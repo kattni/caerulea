@@ -1,0 +1,92 @@
+import asyncio
+import uuid
+
+import pytest
+
+from waggledance import (
+    AttributeNotFound,
+    Central,
+    ConnectionFailed,
+    DeviceNotFound,
+    NotConnected,
+    Properties,
+    normalize_uuid,
+)
+from waggledance.backends.fake import FakeBackend, FakePeripheral
+
+SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
+TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
+
+
+def make_wand():
+    wand = FakePeripheral("AA:BB:CC:DD:EE:FF", name="TW_WANDBLUE")
+    uart = wand.add_service(SERVICE)
+    uart.add_characteristic(RX, Properties.WRITE | Properties.READ, b"\x00")
+    uart.add_characteristic(TX, Properties.NOTIFY)
+    return wand
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (0x2902, "00002902-0000-1000-8000-00805f9b34fb"),
+        ("2902", "00002902-0000-1000-8000-00805f9b34fb"),
+        ("0x2A19", "00002a19-0000-1000-8000-00805f9b34fb"),
+        (TX.upper(), TX),
+    ],
+)
+def test_normalize_uuid(value, expected):
+    assert normalize_uuid(value) == uuid.UUID(expected)
+
+
+async def test_find_connect_read_write():
+    wand = make_wand()
+    async with Central(FakeBackend([wand])) as central:
+        adv = await central.find(name="TW_WANDBLUE", timeout=1)
+        async with await central.connect(adv) as conn:
+            assert await conn.read(RX) == b"\x00"
+            await conn.write(RX, b"\x01\x02")
+        assert wand.characteristic(RX).writes == [b"\x01\x02"]
+        assert not conn.is_connected
+
+
+async def test_find_times_out_and_stops_scanning():
+    backend = FakeBackend([make_wand()])
+    async with Central(backend) as central:
+        with pytest.raises(DeviceNotFound):
+            await central.find(name="something else", timeout=0.1)
+        assert not backend.scanning
+
+
+async def test_concurrent_operations_are_queued():
+    # The fake backend raises GattError if two operations overlap.
+    async with Central(FakeBackend([make_wand()], latency=0.01)) as central:
+        conn = await central.connect("AA:BB:CC:DD:EE:FF")
+        results = await asyncio.gather(*(conn.read(RX) for _ in range(5)))
+        assert results == [b"\x00"] * 5
+
+
+async def test_subscription_ends_when_peripheral_disconnects():
+    wand = make_wand()
+    async with Central(FakeBackend([wand])) as central:
+        conn = await central.connect("AA:BB:CC:DD:EE:FF")
+        async with conn.subscribe(TX) as readings:
+            wand.notify(TX, b"one")
+            wand.notify(TX, b"two")
+            assert await readings.get(timeout=1) == b"one"
+            wand.disconnect()
+            assert [data async for data in readings] == [b"two"]
+        assert isinstance(conn.disconnect_error, ConnectionFailed)
+        with pytest.raises(NotConnected):
+            await conn.read(RX)
+
+
+async def test_duplicate_uuid_needs_a_service():
+    wand = make_wand()
+    wand.add_service(0x180F).add_characteristic(RX, Properties.READ, b"other")
+    async with Central(FakeBackend([wand])) as central:
+        conn = await central.connect("AA:BB:CC:DD:EE:FF")
+        with pytest.raises(AttributeNotFound):
+            conn.characteristic(RX)
+        assert await conn.read(conn.characteristic(RX, service=0x180F)) == b"other"

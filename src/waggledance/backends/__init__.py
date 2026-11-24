@@ -1,0 +1,24 @@
+"""Platform backends. `default_backend()` picks the one for this platform."""
+
+from __future__ import annotations
+
+import sys
+
+from .base import Backend, BackendConnection, ConnectionEvents
+
+__all__ = ["Backend", "BackendConnection", "ConnectionEvents", "default_backend"]
+
+
+def default_backend() -> Backend:
+    if sys.platform == "android" or hasattr(sys, "getandroidapilevel"):
+        from .android import AndroidBackend
+
+        return AndroidBackend()
+    if sys.platform in ("darwin", "ios"):
+        from .corebluetooth import CoreBluetoothBackend
+
+        return CoreBluetoothBackend()
+    raise NotImplementedError(
+        f"waggledance has no backend for {sys.platform!r} yet. BlueZ (Linux) and "
+        "WinRT (Windows) are planned; pass backend=FakeBackend(...) to test without hardware."
+    )

@@ -1,0 +1,134 @@
+"""The contract between the platform-independent core and each platform backend.
+
+What the core guarantees to a backend:
+
+* Every coroutine method is awaited on the event loop that opened the backend.
+* At most one GATT operation (`read`, `write`, `read_descriptor`,
+  `write_descriptor`, `set_notify`) is in flight per connection. Android
+  requires this, and it lets every backend keep a single "pending" slot.
+* No GATT operation is started on a connection after it has reported
+  `disconnected`.
+* An operation that times out or is cancelled is cancelled with
+  `CancelledError`. The backend must clear its pending slot when that happens.
+
+What a backend must do:
+
+* Bring every platform callback onto the event loop with `post()`, which is
+  safe to call from any thread, before touching core objects or futures.
+* Copy platform-owned buffers into `bytes` on the callback thread, before
+  posting, since platforms reuse them.
+* Report each received notification with `ConnectionEvents.notification()`,
+  and every disconnection, expected or not, exactly once with
+  `ConnectionEvents.disconnected()`.
+"""
+
+from __future__ import annotations
+
+import abc
+import asyncio
+import logging
+from collections.abc import Callable, Sequence
+from typing import Protocol
+from uuid import UUID
+
+from ..model import Advertisement, Characteristic, Descriptor, Service
+
+log = logging.getLogger("waggledance")
+
+
+class ConnectionEvents(Protocol):
+    """Implemented by the core; called by backends on the event loop thread."""
+
+    def notification(self, characteristic: Characteristic, data: bytes) -> None: ...
+
+    def disconnected(self, error: BaseException | None) -> None: ...
+
+
+class Backend(abc.ABC):
+    """One Bluetooth adapter on one platform."""
+
+    #: Short name, for logs and error messages.
+    name: str = "unknown"
+
+    def __init__(self) -> None:
+        self.loop: asyncio.AbstractEventLoop | None = None
+        #: Set by the core while a scan is running. Call it on the loop thread.
+        self.on_advertisement: Callable[[Advertisement], None] | None = None
+        #: Set by the core while a scan is running; ends the scan with an error.
+        self.on_scan_error: Callable[[BaseException], None] | None = None
+
+    def post(self, callback: Callable[..., object], *args: object) -> None:
+        """Run `callback(*args)` on the event loop. Safe from any thread."""
+        loop = self.loop
+        if loop is None or loop.is_closed():
+            log.debug("Dropping %s: no running event loop", callback)
+            return
+        try:
+            loop.call_soon_threadsafe(callback, *args)
+        except RuntimeError:  # The loop closed between the check and the call.
+            log.debug("Dropping %s: event loop closed", callback)
+
+    def emit_advertisement(self, advertisement: Advertisement) -> None:
+        """Deliver an advertisement to the running scan, if any. Loop thread only."""
+        if self.on_advertisement is not None:
+            self.on_advertisement(advertisement)
+
+    def emit_scan_error(self, error: BaseException) -> None:
+        """Fail the running scan, if any, with `error`. Loop thread only."""
+        if self.on_scan_error is not None:
+            self.on_scan_error(error)
+
+    @abc.abstractmethod
+    async def open(self) -> None:
+        """Wait until the adapter is ready, asking the user for permission if
+        the platform needs it. Raise `AdapterUnavailable` or `PermissionDenied`."""
+
+    async def close(self) -> None:
+        """Release the adapter. Connections are already closed when this runs."""
+
+    @abc.abstractmethod
+    async def start_scan(self, service_uuids: Sequence[UUID]) -> None:
+        """Start reporting advertisements through `emit_advertisement()`.
+
+        An empty `service_uuids` means every peripheral. Report every
+        advertising packet, not just the first per peripheral."""
+
+    @abc.abstractmethod
+    async def stop_scan(self) -> None: ...
+
+    @abc.abstractmethod
+    async def connect(self, identifier: str, events: ConnectionEvents) -> BackendConnection:
+        """Connect and discover the whole GATT table before returning.
+
+        If cancelled, abandon the attempt so the peripheral is not left
+        connected."""
+
+
+class BackendConnection(abc.ABC):
+    """One open connection, with its GATT table already discovered."""
+
+    services: list[Service]
+    #: The ATT MTU. Writes without response carry at most `mtu - 3` bytes.
+    mtu: int = 23
+
+    @abc.abstractmethod
+    async def read(self, characteristic: Characteristic) -> bytes: ...
+
+    @abc.abstractmethod
+    async def write(self, characteristic: Characteristic, data: bytes, with_response: bool) -> None: ...
+
+    @abc.abstractmethod
+    async def read_descriptor(self, descriptor: Descriptor) -> bytes: ...
+
+    @abc.abstractmethod
+    async def write_descriptor(self, descriptor: Descriptor, data: bytes) -> None: ...
+
+    @abc.abstractmethod
+    async def set_notify(self, characteristic: Characteristic, enabled: bool) -> None:
+        """Turn notifications (or indications, if that is all the
+        characteristic supports) on or off, including the CCCD write."""
+
+    @abc.abstractmethod
+    async def disconnect(self) -> None:
+        """Start disconnecting. Completion is reported through
+        `ConnectionEvents.disconnected()`, as for any other disconnection."""

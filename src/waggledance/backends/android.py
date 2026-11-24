@@ -1,0 +1,550 @@
+"""Android backend, for apps packaged with Briefcase (which uses Chaquopy).
+
+An app needs two things in its Briefcase configuration:
+
+* `permission.bluetooth = "<why the app uses Bluetooth>"`, which declares
+  BLUETOOTH_SCAN and BLUETOOTH_CONNECT (and location on Android 11 and older).
+* The static proxies described in `android_proxies.py`.
+
+`open()` asks the user for the runtime permissions if they haven't been
+granted. Only the Activity hears the user's answer, so in a Toga app the
+request goes through Toga; anywhere else, pass `request_permissions=`.
+
+Peripherals are identified by MAC address.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import logging
+from collections.abc import Awaitable, Callable, Sequence
+from uuid import UUID
+
+from android.bluetooth import (
+    BluetoothAdapter,
+    BluetoothDevice,
+    BluetoothGattService,
+    BluetoothManager,
+)
+from android.bluetooth.le import ScanFilter, ScanSettings
+from android.content import Context
+from android.content.pm import PackageManager
+from android.os import Build, ParcelUuid
+from java import cast
+from java.util import ArrayList, UUID as JavaUUID
+
+from ..errors import (
+    AdapterUnavailable,
+    BluetoothError,
+    ConnectionFailed,
+    DeviceNotFound,
+    GattError,
+    NotConnected,
+    PermissionDenied,
+)
+from ..model import Advertisement, Characteristic, Descriptor, Properties, Service
+from ..uuids import CCCD, normalize_uuid
+from .base import Backend, BackendConnection, ConnectionEvents
+
+log = logging.getLogger("waggledance.android")
+
+SDK = Build.VERSION.SDK_INT
+
+GATT_SUCCESS = 0
+GATT_ERROR = 133
+STATE_DISCONNECTED, STATE_CONNECTED = 0, 2
+WRITE_TYPE_NO_RESPONSE, WRITE_TYPE_DEFAULT = 1, 2
+NO_TX_POWER = -2147483648  # ScanRecord's Integer.MIN_VALUE for "absent".
+
+DISCONNECT_REASONS = {
+    8: "the connection timed out",
+    19: "the peripheral closed the connection",
+    22: "this device closed the connection",
+    62: "the connection couldn't be established",
+    GATT_ERROR: "GATT_ERROR (133), usually a transient Android failure",
+}
+SCAN_ERRORS = {
+    1: "a scan is already running",
+    2: "the app couldn't register for scanning",
+    3: "an internal error occurred",
+    4: "this device can't scan for Bluetooth LE",
+    5: "the Bluetooth hardware is out of resources",
+    6: "the app is scanning too often (Android allows 5 scan starts per 30 seconds)",
+}
+
+PermissionRequester = Callable[[list[str]], Awaitable[dict[str, bool]]]
+
+
+def _bytes(value) -> bytes:
+    """Copy a Java byte[] (or null) into bytes."""
+    if value is None:
+        return b""
+    try:
+        return bytes(value)
+    except (TypeError, ValueError):
+        return bytes(b & 0xFF for b in value)
+
+
+def _uuid(java_uuid) -> UUID:
+    return normalize_uuid(str(java_uuid.toString()))
+
+
+def _items(collection) -> list:
+    """The elements of a java.util.Collection (or null). Chaquopy doesn't make
+    Java collections iterable, but it does make Java arrays iterable."""
+    return [] if collection is None else list(collection.toArray())
+
+
+def _required_permissions() -> list[str]:
+    if SDK >= 31:
+        return ["android.permission.BLUETOOTH_SCAN", "android.permission.BLUETOOTH_CONNECT"]
+    return ["android.permission.ACCESS_FINE_LOCATION"]
+
+
+def _default_context():
+    from com.chaquo.python import Python
+    from com.chaquo.python.android import AndroidPlatform
+
+    return cast(AndroidPlatform, Python.getPlatform()).getApplication()
+
+
+def _toga_permission_requester() -> PermissionRequester | None:
+    """Request permissions through the running Toga app, if there is one."""
+    try:
+        import toga
+    except ImportError:
+        return None
+    impl = getattr(getattr(toga.App, "app", None), "_impl", None)
+    if impl is None or not hasattr(impl, "request_permissions"):
+        return None
+
+    async def request(permissions: list[str]) -> dict[str, bool]:
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+
+        def on_complete(names, results):
+            outcome = {str(n): r == PackageManager.PERMISSION_GRANTED for n, r in zip(names, results)}
+            loop.call_soon_threadsafe(lambda: future.done() or future.set_result(outcome))
+
+        impl.request_permissions(permissions, on_complete)
+        return await future
+
+    return request
+
+
+def _guarded(method):
+    """Platform callbacks must never raise into Java: log instead."""
+
+    @functools.wraps(method)
+    def wrapper(*args):
+        try:
+            method(*args)
+        except Exception:
+            log.exception("Error in %s", method.__name__)
+
+    return wrapper
+
+
+def _advertisement(result) -> Advertisement:
+    device = result.getDevice()
+    record = result.getScanRecord()
+    name = None
+    uuids: tuple[UUID, ...] = ()
+    manufacturer: dict[int, bytes] = {}
+    service_data: dict[UUID, bytes] = {}
+    tx_power = None
+    if record is not None:
+        name = record.getDeviceName()
+        uuids = tuple(_uuid(p.getUuid()) for p in _items(record.getServiceUuids()))
+        if (mfr := record.getManufacturerSpecificData()) is not None:
+            for i in range(mfr.size()):
+                manufacturer[mfr.keyAt(i)] = _bytes(mfr.valueAt(i))
+        if (data := record.getServiceData()) is not None:
+            for key in _items(data.keySet()):
+                service_data[_uuid(key.getUuid())] = _bytes(data.get(key))
+        level = record.getTxPowerLevel()
+        tx_power = None if level == NO_TX_POWER else level
+    return Advertisement(
+        identifier=str(device.getAddress()),
+        name=str(name) if name else None,
+        rssi=result.getRssi(),
+        service_uuids=uuids,
+        manufacturer_data=manufacturer,
+        service_data=service_data,
+        tx_power=tx_power,
+        connectable=bool(result.isConnectable()) if SDK >= 26 else None,
+    )
+
+
+class _ScanHandler:
+    """Receives `ScanCallback` events on a Binder thread."""
+
+    def __init__(self, backend: AndroidBackend):
+        self.backend = backend
+
+    @_guarded
+    def scan_result(self, result) -> None:
+        self.backend.post(self.backend.emit_advertisement, _advertisement(result))
+
+    @_guarded
+    def scan_failed(self, code: int) -> None:
+        reason = SCAN_ERRORS.get(code, f"error {code}")
+        self.backend.post(self.backend.emit_scan_error, BluetoothError(f"Scanning failed: {reason}"))
+
+
+class AndroidBackend(Backend):
+    name = "android"
+
+    def __init__(self, context=None, request_permissions: PermissionRequester | None = None):
+        """`context` defaults to the application context. `request_permissions`
+        is an async callable taking permission names and returning which were
+        granted; by default the running Toga app is used."""
+        super().__init__()
+        self._context = context
+        self._request_permissions = request_permissions
+        self._adapter = None
+        self._scanner = None
+        self._scan_callback = None
+        self._proxies = None
+        self._connections: set[_Connection] = set()
+
+    async def open(self) -> None:
+        try:
+            from . import android_proxies
+        except Exception as exc:
+            raise BluetoothError(
+                "waggledance's Java classes aren't in this app. Add this to the app's "
+                "pyproject.toml and rebuild:\n"
+                "build_gradle_extra_content = 'chaquopy.defaultConfig.staticProxy("
+                '"waggledance.backends.android_proxies")\''
+            ) from exc
+        self._proxies = android_proxies
+        if self._context is None:
+            self._context = _default_context()
+        await self._ensure_permissions()
+        manager = cast(BluetoothManager, self._context.getSystemService(Context.BLUETOOTH_SERVICE))
+        adapter = manager.getAdapter() if manager is not None else None
+        if adapter is None:
+            raise AdapterUnavailable("This device has no Bluetooth adapter")
+        if not adapter.isEnabled():
+            raise AdapterUnavailable("Bluetooth is turned off")
+        self._adapter = adapter
+
+    async def _ensure_permissions(self) -> None:
+        missing = [
+            p for p in _required_permissions()
+            if self._context.checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED
+        ]
+        if not missing:
+            return
+        request = self._request_permissions or _toga_permission_requester()
+        if request is None:
+            raise PermissionDenied(
+                f"This app needs {', '.join(missing)}. Grant them first, or pass "
+                "request_permissions= to AndroidBackend."
+            )
+        granted = await request(missing)
+        refused = [p for p in missing if not granted.get(p)]
+        if refused:
+            raise PermissionDenied(
+                f"Bluetooth permission refused ({', '.join(refused)}). If the user wasn't "
+                'asked, check the app declares permission.bluetooth in pyproject.toml.'
+            )
+
+    async def close(self) -> None:
+        for conn in list(self._connections):
+            conn._close_gatt()
+        self._connections.clear()
+
+    # Scanning.
+
+    async def start_scan(self, service_uuids: Sequence[UUID]) -> None:
+        scanner = self._adapter.getBluetoothLeScanner()
+        if scanner is None:
+            raise AdapterUnavailable("Bluetooth is turned off")
+        filters = None
+        if service_uuids:
+            filters = ArrayList()
+            for u in service_uuids:
+                filters.add(ScanFilter.Builder().setServiceUuid(ParcelUuid.fromString(str(u))).build())
+        settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
+        self._scanner = scanner
+        self._scan_callback = self._proxies.WaggleDanceScanCallback(_ScanHandler(self))
+        scanner.startScan(filters, settings, self._scan_callback)
+
+    async def stop_scan(self) -> None:
+        if self._scanner is not None and self._scan_callback is not None:
+            try:
+                self._scanner.stopScan(self._scan_callback)
+            except Exception as exc:  # Throws if Bluetooth was turned off meanwhile.
+                log.debug("stopScan failed: %s", exc)
+        self._scanner = self._scan_callback = None
+
+    # Connecting.
+
+    async def connect(self, identifier: str, events: ConnectionEvents) -> BackendConnection:
+        address = identifier.upper()
+        if not BluetoothAdapter.checkBluetoothAddress(address):
+            raise DeviceNotFound(f"{identifier} isn't a Bluetooth address")
+        device = self._adapter.getRemoteDevice(address)
+        for attempt in (1, 2):
+            conn = _Connection(self, device, address, events)
+            self._connections.add(conn)
+            try:
+                await conn.open()
+                return conn
+            except ConnectionFailed as exc:
+                self._connections.discard(conn)
+                # 133 is Android's catch-all, and often succeeds on a second try.
+                if getattr(exc, "status", None) != GATT_ERROR or attempt == 2:
+                    raise
+                log.info("Connecting to %s failed with status 133; retrying", address)
+                await asyncio.sleep(0.5)
+            except BaseException:
+                self._connections.discard(conn)
+                raise
+        raise AssertionError("unreachable")
+
+
+class _GattHandler:
+    """Receives `BluetoothGattCallback` events on a Binder thread, copies what
+    it needs, and posts it to the event loop."""
+
+    def __init__(self, conn: _Connection):
+        self.conn = conn
+
+    def _post(self, *args) -> None:
+        self.conn.backend.post(*args)
+
+    @_guarded
+    def connection_state_changed(self, status: int, new_state: int) -> None:
+        self._post(self.conn._state_changed, status, new_state)
+
+    @_guarded
+    def services_discovered(self, status: int) -> None:
+        self._post(self.conn._done, "services", None, status, None)
+
+    @_guarded
+    def characteristic_read(self, characteristic, status: int) -> None:
+        value = _bytes(characteristic.getValue())
+        self._post(self.conn._done, "read", characteristic.getInstanceId(), status, value)
+
+    @_guarded
+    def characteristic_written(self, characteristic, status: int) -> None:
+        self._post(self.conn._done, "write", characteristic.getInstanceId(), status, None)
+
+    @_guarded
+    def characteristic_changed(self, characteristic) -> None:
+        value = _bytes(characteristic.getValue())
+        self._post(self.conn._notified, characteristic.getInstanceId(), value)
+
+    @_guarded
+    def descriptor_read(self, descriptor, status: int) -> None:
+        value = _bytes(descriptor.getValue())
+        self._post(self.conn._done, "read_descriptor", _descriptor_key(descriptor), status, value)
+
+    @_guarded
+    def descriptor_written(self, descriptor, status: int) -> None:
+        self._post(self.conn._done, "write_descriptor", _descriptor_key(descriptor), status, None)
+
+    @_guarded
+    def mtu_changed(self, mtu: int, status: int) -> None:
+        self._post(self.conn._done, "mtu", None, status, mtu)
+
+
+def _descriptor_key(descriptor) -> tuple[int, str]:
+    # BluetoothGattDescriptor's instance ID isn't public API.
+    return descriptor.getCharacteristic().getInstanceId(), str(descriptor.getUuid().toString())
+
+
+class _Connection(BackendConnection):
+    def __init__(self, backend: AndroidBackend, device, address: str, events: ConnectionEvents):
+        self.backend = backend
+        self.device = device
+        self.address = address
+        self._events = events
+        self._gatt = None
+        self._connected: asyncio.Future | None = None
+        self._pending: tuple[str, object, asyncio.Future] | None = None
+        self._characteristics: dict[int, Characteristic] = {}
+        self._closing = False
+        self._closed = False
+        # Until open() returns, failures surface as its exception, not as a
+        # disconnection, so a retried attempt can't close the core's Connection.
+        self._opened = False
+        self.services = []
+        self.mtu = 23
+
+    async def open(self) -> None:
+        loop = self.backend.loop
+        self._connected = loop.create_future()
+        callback = self.backend._proxies.WaggleDanceGattCallback(_GattHandler(self))
+        self._gatt = self.device.connectGatt(self.backend._context, False, callback, BluetoothDevice.TRANSPORT_LE)
+        if self._gatt is None:
+            raise ConnectionFailed(f"Android refused to connect to {self.address}")
+        try:
+            await self._connected
+            await self._wait("services", None, self._gatt.discoverServices)
+            self._build_model()
+            try:
+                await asyncio.wait_for(self._wait("mtu", None, lambda: self._gatt.requestMtu(517)), 3)
+            except (BluetoothError, TimeoutError) as exc:
+                log.debug("MTU request failed; staying at %d: %s", self.mtu, exc)
+        except BaseException:
+            self._closed = True
+            self._close_gatt()
+            raise
+        self._opened = True
+
+    def _build_model(self) -> None:
+        services = []
+        for s in _items(self._gatt.getServices()):
+            svc = Service(
+                _uuid(s.getUuid()), s.getInstanceId(),
+                s.getType() == BluetoothGattService.SERVICE_TYPE_PRIMARY, native=s,
+            )
+            for c in _items(s.getCharacteristics()):
+                handle = c.getInstanceId()
+                ch = Characteristic(_uuid(c.getUuid()), handle, Properties(c.getProperties() & 0xFF), svc, native=c)
+                ch.descriptors = [
+                    Descriptor(_uuid(d.getUuid()), handle + 1 + i, ch, native=d)
+                    for i, d in enumerate(_items(c.getDescriptors()))
+                ]
+                svc.characteristics.append(ch)
+                self._characteristics[handle] = ch
+            services.append(svc)
+        self.services = services
+
+    # Pending-operation bookkeeping. The core runs one operation at a time.
+
+    async def _wait(self, kind: str, key, start: Callable[[], object]):
+        if self._closed:
+            raise NotConnected(f"{self.address} is disconnected")
+        future = self.backend.loop.create_future()
+        self._pending = (kind, key, future)
+        try:
+            started = start()
+            # Older APIs return a boolean; API 33's write methods return a status code.
+            if started is False or (not isinstance(started, bool) and isinstance(started, int) and started != 0):
+                raise GattError(f"Android couldn't start the {kind.replace('_', ' ')}", None if started is False else started)
+            return await future
+        finally:
+            if self._pending is not None and self._pending[2] is future:
+                self._pending = None
+
+    def _done(self, kind: str, key, status: int, value) -> None:
+        pending = self._pending
+        if pending is None or pending[0] != kind or pending[1] != key:
+            log.debug("Ignoring unexpected %s callback", kind)
+            return
+        self._pending = None
+        future = pending[2]
+        if future.done():
+            return
+        if status != GATT_SUCCESS:
+            future.set_exception(GattError(f"{kind.replace('_', ' ').capitalize()} failed", status))
+        else:
+            if kind == "mtu":
+                self.mtu = value
+            future.set_result(value)
+
+    def _notified(self, key: int, data: bytes) -> None:
+        if (ch := self._characteristics.get(key)) is not None:
+            self._events.notification(ch, data)
+
+    def _state_changed(self, status: int, new_state: int) -> None:
+        if new_state == STATE_CONNECTED and status == GATT_SUCCESS:
+            if self._connected is not None and not self._connected.done():
+                self._connected.set_result(None)
+            return
+        if new_state == STATE_CONNECTED:
+            return  # Connected with an error status; a disconnect follows.
+        reason = None
+        if not (self._closing and status in (GATT_SUCCESS, 22)):
+            reason = ConnectionFailed(f"{self.address} disconnected: {DISCONNECT_REASONS.get(status, f'status {status}')}")
+            reason.status = status
+        if self._connected is not None and not self._connected.done():
+            self._connected.set_exception(reason or ConnectionFailed(f"{self.address} disconnected"))
+            self._connected.exception()  # Retrieved by open(); stop asyncio warning if it isn't.
+        self._lost(reason)
+
+    def _close_gatt(self) -> None:
+        if self._gatt is not None:
+            try:
+                self._gatt.close()
+            except Exception as exc:
+                log.debug("BluetoothGatt.close() failed: %s", exc)
+            self._gatt = None
+        self.backend._connections.discard(self)
+
+    def _lost(self, reason: BaseException | None) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._pending is not None:
+            future = self._pending[2]
+            self._pending = None
+            if not future.done():
+                future.set_exception(NotConnected(f"{self.address} disconnected"))
+        self._close_gatt()
+        if self._opened:
+            self._events.disconnected(reason)
+
+    # GATT operations.
+
+    async def read(self, characteristic: Characteristic) -> bytes:
+        c = characteristic.native
+        return await self._wait("read", c.getInstanceId(), lambda: self._gatt.readCharacteristic(c))
+
+    async def write(self, characteristic: Characteristic, data: bytes, with_response: bool) -> None:
+        c = characteristic.native
+        write_type = WRITE_TYPE_DEFAULT if with_response else WRITE_TYPE_NO_RESPONSE
+
+        def start():
+            if SDK >= 33:
+                return self._gatt.writeCharacteristic(c, data, write_type)
+            c.setWriteType(write_type)
+            c.setValue(data)
+            return self._gatt.writeCharacteristic(c)
+
+        # Android reports writes without response too, once they are queued.
+        await self._wait("write", c.getInstanceId(), start)
+
+    async def read_descriptor(self, descriptor: Descriptor) -> bytes:
+        d = descriptor.native
+        return await self._wait("read_descriptor", _descriptor_key(d), lambda: self._gatt.readDescriptor(d))
+
+    async def write_descriptor(self, descriptor: Descriptor, data: bytes) -> None:
+        await self._write_descriptor(descriptor.native, data)
+
+    async def _write_descriptor(self, d, data: bytes) -> None:
+        def start():
+            if SDK >= 33:
+                return self._gatt.writeDescriptor(d, data)
+            d.setValue(data)
+            return self._gatt.writeDescriptor(d)
+
+        await self._wait("write_descriptor", _descriptor_key(d), start)
+
+    async def set_notify(self, characteristic: Characteristic, enabled: bool) -> None:
+        c = characteristic.native
+        if not self._gatt.setCharacteristicNotification(c, enabled):
+            raise GattError("Android refused to change the notification state")
+        cccd = c.getDescriptor(JavaUUID.fromString(str(CCCD)))
+        if cccd is None:
+            log.warning("%s has no CCCD; relying on the peripheral to notify anyway", characteristic.uuid)
+            return
+        if not enabled:
+            value = b"\x00\x00"
+        elif Properties.NOTIFY in characteristic.properties:
+            value = b"\x01\x00"
+        else:
+            value = b"\x02\x00"
+        await self._write_descriptor(cccd, value)
+
+    async def disconnect(self) -> None:
+        if self._gatt is None or self._closed:
+            return
+        self._closing = True
+        self._gatt.disconnect()
