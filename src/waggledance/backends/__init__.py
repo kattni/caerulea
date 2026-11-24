@@ -14,6 +14,10 @@ def default_backend() -> Backend:
         from .android import AndroidBackend
 
         return AndroidBackend()
+    if sys.platform == "win32":
+        from .winrt import WinRTBackend
+
+        return WinRTBackend()
     if sys.platform in ("darwin", "ios"):
         from .corebluetooth import CoreBluetoothBackend
 
