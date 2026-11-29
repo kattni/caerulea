@@ -316,8 +316,7 @@ class Central:
         `target` is an `Advertisement` or its `identifier`. BlueZ, Windows and
         Apple platforms can only connect to a peripheral they have seen
         advertising, so if the OS doesn't know it yet, this scans for it
-        first. The scan counts towards `timeout`, and can't start while
-        another scan is running.
+        first. The scan counts towards `timeout`.
 
         `pair=True` pairs before discovering services, unless already paired,
         for peripherals that hide or refuse them until then. `timeout` covers
@@ -378,10 +377,6 @@ class Central:
     ) -> Advertisement:
         """Scan for a peripheral the OS doesn't know yet, so `connect()` can
         try again."""
-        if self._scanner is not None:
-            raise DeviceNotFound(
-                f"{unknown}, and it can't be scanned for while another scan is running"
-            ) from None
         log.debug("%s; scanning for it", unknown)
         try:
             return await self.find(identifier=identifier, timeout=timeout)
