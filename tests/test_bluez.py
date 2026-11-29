@@ -7,6 +7,7 @@ format, so the backend sees the same types it would from a real bus.
 
 import asyncio
 import io
+import socket
 
 import pytest
 
@@ -44,6 +45,8 @@ class FakeBlueZ:
         self.handlers = []
         self.serial = 0
         self.values = {RX: b"\x00", TX: b""}
+        #: bluetoothd's ends of AcquireNotify sockets, by characteristic path.
+        self.notify_sockets = {}
         self.device = {
             "Address": Variant("s", ADDRESS),
             "Name": Variant("s", "TW_WANDBLUE"),
@@ -54,15 +57,16 @@ class FakeBlueZ:
         }
 
         def char(uuid, handle, flags):
-            return {
-                bluez.GATT_CHARACTERISTIC: {
-                    "UUID": Variant("s", uuid),
-                    "Service": Variant("o", SERVICE),
-                    "Handle": Variant("q", handle),
-                    "Flags": Variant("as", flags),
-                    "MTU": Variant("q", 247),
-                }
+            props = {
+                "UUID": Variant("s", uuid),
+                "Service": Variant("o", SERVICE),
+                "Handle": Variant("q", handle),
+                "Flags": Variant("as", flags),
+                "MTU": Variant("q", 247),
             }
+            if "notify" in flags:
+                props["NotifyAcquired"] = Variant("b", False)
+            return {bluez.GATT_CHARACTERISTIC: props}
 
         self.objects = {
             "/org/bluez/hci0": {bluez.ADAPTER: {"Powered": Variant("b", True)}},
@@ -85,6 +89,11 @@ class FakeBlueZ:
         }
 
     # The parts of MessageBus the backend uses.
+
+    def bus(self, bus_type, negotiate_unix_fd=False):
+        """Stands in for the MessageBus constructor."""
+        self.negotiate_unix_fd = negotiate_unix_fd
+        return self
 
     async def connect(self):
         self.loop = asyncio.get_running_loop()
@@ -112,10 +121,14 @@ class FakeBlueZ:
         else:
             reply = Message.new_method_return(msg, *(method(msg) or ("", [])))
         reply.serial = self._next_serial()
+        received = wire(reply)
+        # File descriptors travel beside the message, if the bus allows them.
+        if self.negotiate_unix_fd:
+            received.unix_fds = reply.unix_fds
         # Signals emitted by `method` are already queued, so, as with
         # bluetoothd, they're handled before the caller sees the reply.
         future = self.loop.create_future()
-        self.loop.call_soon(future.set_result, wire(reply))
+        self.loop.call_soon(future.set_result, received)
         return await future
 
     # bluetoothd.
@@ -217,12 +230,21 @@ class FakeBlueZ:
     def do_StopNotify(self, msg):
         pass
 
+    def do_AcquireNotify(self, msg):
+        # BlueZ uses SOCK_SEQPACKET, which macOS lacks. SOCK_DGRAM also keeps
+        # each notification separate.
+        ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.notify_sockets[msg.path] = ours
+        return "hq", [0, 247], [theirs.detach()]
+
 
 @pytest.fixture
 def fake(monkeypatch):
     fake = FakeBlueZ()
-    monkeypatch.setattr(bluez, "MessageBus", lambda bus_type: fake)
-    return fake
+    monkeypatch.setattr(bluez, "MessageBus", fake.bus)
+    yield fake
+    for sock in fake.notify_sockets.values():
+        sock.close()
 
 
 async def test_scan_connect_notify_read_disconnect(fake):
@@ -265,6 +287,14 @@ async def test_peripheral_disconnects(fake):
             assert [data async for data in readings] == []
         assert isinstance(conn.disconnect_error, ConnectionFailed)
         assert "terminated by remote host" in str(conn.disconnect_error)
+
+
+async def test_acquire_notify(fake):
+    async with Central(bluez.BlueZBackend(acquire_notify=True)) as central:
+        conn = await central.connect(await central.find(name="TW_WANDBLUE", timeout=1))
+        async with conn.subscribe(TX_UUID) as readings:
+            fake.notify_sockets[TX].send(b"98.6*F\r\n")
+            assert await readings.get(timeout=1) == b"98.6*F\r\n"
 
 
 async def test_pair_and_unpair(fake):
