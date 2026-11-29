@@ -4,8 +4,9 @@ What the core guarantees to a backend:
 
 * Every coroutine method is awaited on the event loop that opened the backend.
 * At most one GATT operation (`read`, `write`, `read_descriptor`,
-  `write_descriptor`, `set_notify`) is in flight per connection. Android
-  requires this, and it lets every backend keep a single "pending" slot.
+  `write_descriptor`, `set_notify`, `pair`) is in flight per connection.
+  Android requires this, and it lets every backend keep a single "pending"
+  slot.
 * No GATT operation is started on a connection after it has reported
   `disconnected`.
 * An operation that times out or is cancelled is cancelled with
@@ -107,9 +108,13 @@ class Backend(abc.ABC):
 
     @abc.abstractmethod
     async def connect(
-        self, identifier: str, events: ConnectionEvents
+        self, identifier: str, events: ConnectionEvents, pair: bool = False
     ) -> BackendConnection:
         """Connect and discover the whole GATT table before returning.
+
+        If `pair` is true, pair first, unless already paired, as
+        `BackendConnection.pair()` does; a platform that pairs on demand
+        ignores it.
 
         If cancelled, abandon the attempt so the peripheral is not left
         connected."""
@@ -140,6 +145,17 @@ class BackendConnection(abc.ABC):
     async def set_notify(self, characteristic: Characteristic, enabled: bool) -> None:
         """Turn notifications (or indications, if that is all the
         characteristic supports) on or off, including the CCCD write."""
+
+    async def pair(self) -> None:
+        """Pair, unless already paired, and return once paired. Raise
+        `PairingFailed` if pairing fails or is refused."""
+        raise NotImplementedError("This backend can't pair")
+
+    async def unpair(self) -> None:
+        """Remove the pairing, which ends the connection. Report the
+        disconnection through `ConnectionEvents.disconnected(None)`, as for
+        `disconnect()`, by the time this returns."""
+        raise NotImplementedError("This backend can't unpair")
 
     @abc.abstractmethod
     async def disconnect(self) -> None:
