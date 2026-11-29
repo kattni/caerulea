@@ -8,6 +8,18 @@ delegates convert Objective-C values to Python ones on that thread and
 Apple platforms hide MAC addresses: `Advertisement.identifier` is a UUID that
 CoreBluetooth assigns per host.
 
+CoreBluetooth reports read results and notifications through the same delegate
+method, `peripheral:didUpdateValueForCharacteristic:error:`, so a notification
+that arrives while a read of the same characteristic is in flight looks just
+like the read's result. Such a value ends the read unless a subscriber's
+`is_notification` function (see `Connection.subscribe()`) says it is a
+notification. A value that comes with an error always ends the read, since
+notifications can't fail.
+
+CoreBluetooth has no pairing call. The OS pairs on demand, the first time an
+encrypted characteristic is read or written, so `connect(pair=True)` changes
+nothing and `pair()` and `unpair()` aren't supported.
+
 CoreBluetooth always scans actively, so a passive scan raises `BluetoothError`
 rather than quietly sending the scan requests it asked not to send.
 """
@@ -35,6 +47,7 @@ from rubicon.objc.runtime import load_library, objc_id
 
 from ..errors import (
     AdapterUnavailable,
+    AttErrorCode,
     BluetoothError,
     ConnectionFailed,
     DeviceNotFound,
@@ -89,7 +102,7 @@ def _error_info(error) -> ErrorInfo | None:
 def _gatt_error(info: ErrorInfo, what: str) -> BluetoothError:
     domain, code, message = info
     if domain == "CBATTErrorDomain":
-        return GattError(f"{what}: {message}", code)
+        return GattError(f"{what}: {message}", AttErrorCode(code))
     return BluetoothError(f"{what}: {message} ({domain} {code})")
 
 
@@ -136,6 +149,7 @@ def _advertisement(peripheral, data, rssi) -> Advertisement:
         service_data=service_data,
         tx_power=int(tx_power.intValue) if tx_power is not None else None,
         connectable=bool(connectable.boolValue) if connectable is not None else None,
+        native=(peripheral, data),
     )
 
 
@@ -413,7 +427,7 @@ class CoreBluetoothBackend(Backend):
         return None
 
     async def connect(
-        self, identifier: str, events: ConnectionEvents
+        self, identifier: str, events: ConnectionEvents, pair: bool = False
     ) -> BackendConnection:
         self._check_state()
         peripheral = self._peripherals.get(identifier) or self._retrieve(identifier)
@@ -492,13 +506,23 @@ class _Connection(BackendConnection):
             future.set_result(value)
 
     def _value_updated(self, key: int, data: bytes, info: ErrorInfo | None) -> None:
-        # CoreBluetooth reports read results and notifications the same way.
+        # CoreBluetooth reports read results and notifications the same way;
+        # see the module docstring.
+        ch = self._characteristics.get(key)
         pending = self._pending
-        if pending is not None and pending[0] == "read" and pending[1] == key:
+        if (
+            pending is not None
+            and pending[:2] == ("read", key)
+            and (
+                info is not None
+                or ch is None
+                or not self._events.is_notification(ch, data)
+            )
+        ):
             self._done("read", key, info, data)
         elif info is not None:
             log.warning("Notification error: %s", info[2])
-        elif (ch := self._characteristics.get(key)) is not None:
+        elif ch is not None:
             self._events.notification(ch, data)
 
     def _detach(self) -> None:
@@ -607,6 +631,18 @@ class _Connection(BackendConnection):
             "notify",
             c,
             lambda: self.peripheral.setNotifyValue(enabled, forCharacteristic=c),
+        )
+
+    async def pair(self) -> None:
+        raise NotImplementedError(
+            "CoreBluetooth has no pairing call; it pairs on demand, the first time "
+            "an encrypted characteristic is read or written"
+        )
+
+    async def unpair(self) -> None:
+        raise NotImplementedError(
+            "CoreBluetooth has no call to remove a pairing; the user can remove it "
+            "in Bluetooth settings"
         )
 
     async def disconnect(self) -> None:

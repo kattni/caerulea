@@ -1,7 +1,7 @@
 """Java subclasses used by the Android backend.
 
-`BluetoothGattCallback` and `ScanCallback` are abstract classes, which
-Chaquopy's `dynamic_proxy` can't extend, so these are static proxies that
+`BluetoothGattCallback`, `ScanCallback` and `BroadcastReceiver` are abstract
+classes, which Chaquopy's `dynamic_proxy` can't extend, so these are static proxies that
 Chaquopy generates when the app is built. Enable them by adding this to the
 app's Briefcase configuration (the same mechanism Toga uses for its WebView):
 
@@ -12,7 +12,7 @@ app's Briefcase configuration (the same mechanism Toga uses for its WebView):
 Chaquopy's generator reads this file's source, so it must contain only
 top-level imports and proxy classes. Each method forwards to a plain Python
 handler in `android.py`, which does the work and never raises. Android calls
-these methods on Binder threads.
+the callback methods on Binder threads, and `onReceive` on the main thread.
 
 The overrides are the original (pre-API 33) callback signatures. On API 33
 and later, Android's default implementations of the newer overloads call
@@ -26,6 +26,7 @@ from android.bluetooth import (
     BluetoothGattDescriptor,
 )
 from android.bluetooth.le import ScanCallback, ScanResult
+from android.content import BroadcastReceiver, Context, Intent
 from java import Override, jint, jvoid, static_proxy
 from java.util import List
 
@@ -86,3 +87,13 @@ class CaeruleaScanCallback(static_proxy(ScanCallback)):
     @Override(jvoid, [jint])
     def onScanFailed(self, errorCode):
         self.handler.scan_failed(errorCode)
+
+
+class CaeruleaBondReceiver(static_proxy(BroadcastReceiver)):
+    def __init__(self, handler):
+        self.handler = handler
+        super().__init__()
+
+    @Override(jvoid, [Context, Intent])
+    def onReceive(self, context, intent):
+        self.handler.bond_state_changed(intent)

@@ -10,7 +10,7 @@ from typing import Generic, NamedTuple, Self, TypeVar
 from uuid import UUID
 
 from .backends import Backend, BackendConnection, default_backend
-from .errors import BluetoothError, DeviceNotFound, NotConnected
+from .errors import AttributeNotFound, BluetoothError, DeviceNotFound, NotConnected
 from .model import Advertisement, Characteristic, Descriptor, Properties, Service, _find
 from .uuids import UUIDLike, describe_uuid, normalize_uuid
 
@@ -49,6 +49,13 @@ class _Mailbox(Generic[T]):
             self._event.clear()
             await self._event.wait()
         return self._items.popleft()
+
+
+def _by_handle(items: Iterable[T], handle: int, kind: str) -> T:
+    for item in items:
+        if item.handle == handle:
+            return item
+    raise AttributeNotFound(f"No {kind} has handle {handle:#06x} on this peripheral")
 
 
 def _consume(task: asyncio.Future) -> None:
@@ -277,12 +284,21 @@ class Central:
         raise DeviceNotFound(f"Nothing matching {criteria} was seen within {timeout}s")
 
     async def connect(
-        self, target: Advertisement | str, *, timeout: float | None = 15.0
+        self,
+        target: Advertisement | str,
+        *,
+        timeout: float | None = 15.0,
+        pair: bool = False,
     ) -> Connection:
         """Connect to a peripheral and discover its services.
 
         `target` is an `Advertisement` or its `identifier`. On Apple platforms
-        the peripheral must have been seen in a scan by this process first."""
+        the peripheral must have been seen in a scan by this process first.
+
+        `pair=True` pairs before discovering services, unless already paired,
+        for peripherals that hide or refuse them until then. `timeout` covers
+        pairing too. Apple platforms ignore it, since they pair on demand: see
+        `Connection.pair()`."""
         await self.open()
         if isinstance(target, Advertisement):
             identifier, name = target.identifier, target.name
@@ -291,7 +307,7 @@ class Central:
         conn = Connection(self, identifier, name)
         try:
             backend_conn = await asyncio.wait_for(
-                self.backend.connect(identifier, conn._events), timeout
+                self.backend.connect(identifier, conn._events, pair=pair), timeout
             )
         except TimeoutError:
             raise TimeoutError(
@@ -471,6 +487,9 @@ class _Events:
     def notification(self, characteristic: Characteristic, data: bytes) -> None:
         self._connection._deliver(characteristic, data)
 
+    def is_notification(self, characteristic: Characteristic, data: bytes) -> bool:
+        return self._connection._is_notification(characteristic, data)
+
     def disconnected(self, error: BaseException | None) -> None:
         self._connection._lost(error)
 
@@ -481,7 +500,10 @@ class Connection:
 
     GATT operations are queued and run one at a time, so it is safe to start
     several concurrently. Methods that take a characteristic accept either a
-    `Characteristic` or a UUID; a UUID must be unique on the peripheral.
+    `Characteristic` or a UUID; a UUID must be unique on the peripheral. An
+    `int` there is always a 16- or 32-bit UUID, never an ATT handle: to address
+    an attribute by handle, look it up with `characteristic_by_handle()` or
+    `descriptor_by_handle()` and pass the result.
     """
 
     def __init__(self, central: Central, identifier: str, name: str | None = None):
@@ -543,6 +565,32 @@ class Connection:
             return svc.characteristic(uuid)
         every = [c for s in self.services for c in s.characteristics]
         return _find(every, uuid, "characteristic", "on this peripheral")
+
+    def service_by_handle(self, handle: int) -> Service:
+        """The service whose `handle` is `handle`. See
+        `characteristic_by_handle()` for what a handle means on each platform."""
+        return _by_handle(self.services, handle, "service")
+
+    def characteristic_by_handle(self, handle: int) -> Characteristic:
+        """The characteristic whose `handle` is `handle`.
+
+        On BlueZ and WinRT, `handle` is the peripheral's ATT handle. On
+        CoreBluetooth, which hides ATT handles, and Android, which only
+        exposes its own instance IDs, it is a number that is unique within
+        this connection and may differ from the ATT handle. On those
+        platforms, take handles from the objects in `services` instead of
+        hard-coding them.
+        """
+        every = [c for s in self.services for c in s.characteristics]
+        return _by_handle(every, handle, "characteristic")
+
+    def descriptor_by_handle(self, handle: int) -> Descriptor:
+        """The descriptor whose `handle` is `handle`. See
+        `characteristic_by_handle()` for what a handle means on each platform."""
+        every = [
+            d for s in self.services for c in s.characteristics for d in c.descriptors
+        ]
+        return _by_handle(every, handle, "descriptor")
 
     def _char(self, characteristic: Characteristic | UUIDLike) -> Characteristic:
         if isinstance(characteristic, Characteristic):
@@ -621,18 +669,62 @@ class Connection:
         )
 
     def subscribe(
-        self, characteristic: Characteristic | UUIDLike, *, max_queued: int = 1024
+        self,
+        characteristic: Characteristic | UUIDLike,
+        *,
+        max_queued: int = 1024,
+        is_notification: Callable[[bytes], bool] | None = None,
     ) -> Subscription:
         """Receive notifications or indications. Use the result as an async
         context manager; it is an async iterator of `bytes` payloads that ends
-        when the connection closes."""
+        when the connection closes.
+
+        `is_notification` matters only on Apple platforms, where CoreBluetooth
+        reports read results and notifications the same way. While a read of
+        this characteristic is in flight, the first value to arrive is taken as
+        its result, even if it was a notification. If the two can be told apart
+        by their contents, pass a function that returns True for a
+        notification, and those values come here instead of ending the read.
+        If it returns True for the read's real result, the read times out.
+        Other platforms tell the two apart themselves and never call it."""
         ch = self._char(characteristic)
         if not ch.properties & (Properties.NOTIFY | Properties.INDICATE):
             raise BluetoothError(
                 f"{describe_uuid(ch.uuid)} cannot notify or indicate "
                 f"({ch.properties.describe()})"
             )
-        return Subscription(self, ch, max_queued)
+        return Subscription(self, ch, max_queued, is_notification)
+
+    async def pair(self, *, timeout: float | None = 60.0) -> None:
+        """Pair (bond) with the peripheral, unless already paired.
+
+        Where pairing needs the user, the OS asks: Android shows its own
+        dialog, and on Linux the desktop's Bluetooth agent prompts for any
+        passkey. On Windows only pairing that needs no input ("Just Works")
+        is supported. Raises `PairingFailed` if pairing fails or is refused.
+
+        Apple platforms have no pairing call, so this raises
+        `NotImplementedError` there. They pair on demand instead, the first
+        time an encrypted characteristic is read or written."""
+        backend = self._require()
+        await self._run("Pairing", backend.pair, timeout=timeout)
+
+    async def unpair(self, *, timeout: float | None = 10.0) -> None:
+        """Remove the pairing with the peripheral. This also disconnects, and
+        any operation in flight fails with `NotConnected`.
+
+        On Linux, BlueZ forgets the peripheral too, so scan for it again
+        before reconnecting. Android lets only the user remove a pairing, in
+        Bluetooth settings, and Apple platforms have no pairing call, so this
+        raises `NotImplementedError` on both."""
+        backend = self._require()
+        try:
+            await asyncio.wait_for(backend.unpair(), timeout)
+        except TimeoutError:
+            raise TimeoutError(
+                f"Unpairing from {self.identifier} timed out after {timeout}s"
+            ) from None
+        await self.disconnect()  # In case the backend didn't report it.
 
     async def disconnect(self, *, timeout: float = 5.0) -> None:
         """Disconnect. Any operation in flight fails with `NotConnected`."""
@@ -754,6 +846,20 @@ class Connection:
         for sub in subs:
             sub._mailbox.push(data)
 
+    def _is_notification(self, characteristic: Characteristic, data: bytes) -> bool:
+        for sub in self._subscribers.get(characteristic, ()):
+            if sub._is_notification is None:
+                continue
+            try:
+                if sub._is_notification(data):
+                    return True
+            except Exception:
+                log.exception(
+                    "is_notification() failed on %s; taking it as the read's result",
+                    data.hex(" "),
+                )
+        return False
+
     def _lost(self, error: BaseException | None) -> None:
         if self._closed.is_set():
             return
@@ -773,11 +879,16 @@ class Subscription:
     """Notifications from one characteristic. See `Connection.subscribe()`."""
 
     def __init__(
-        self, connection: Connection, characteristic: Characteristic, max_queued: int
+        self,
+        connection: Connection,
+        characteristic: Characteristic,
+        max_queued: int,
+        is_notification: Callable[[bytes], bool] | None = None,
     ):
         self.connection = connection
         self.characteristic = characteristic
         self._mailbox: _Mailbox[bytes] = _Mailbox(max_queued)
+        self._is_notification = is_notification
 
     @property
     def dropped(self) -> int:
