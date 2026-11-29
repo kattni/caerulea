@@ -1,9 +1,9 @@
 """Command-line tools for exploring BLE peripherals.
 
-    waggledance scan [--timeout S] [--name NAME] [--service UUID] [--every-packet]
-    waggledance explore TARGET [--no-read]
-    waggledance listen TARGET [UUID ...] [--duration S] [--reconnect] [--log FILE]
-    waggledance write TARGET UUID HEX [--no-response]
+    caerulea scan [--timeout S] [--name NAME] [--service UUID] [--every-packet]
+    caerulea explore TARGET [--no-read]
+    caerulea listen TARGET [UUID ...] [--duration S] [--reconnect] [--log FILE]
+    caerulea write TARGET UUID HEX [--no-response]
 
 TARGET is a peripheral's identifier (a MAC address, or a UUID on Apple
 platforms) or its advertised name.
@@ -194,7 +194,7 @@ async def cmd_write(central: Central, args) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(prog="waggledance", description="Explore Bluetooth LE peripherals.")
+    parser = argparse.ArgumentParser(prog="caerulea", description="Explore Bluetooth LE peripherals.")
     parser.add_argument("-v", "--verbose", action="store_true", help="log every operation")
     commands = parser.add_subparsers(dest="command", required=True)
 

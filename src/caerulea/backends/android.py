@@ -47,7 +47,7 @@ from ..model import Advertisement, Characteristic, Descriptor, Properties, Servi
 from ..uuids import CCCD, normalize_uuid
 from .base import Backend, BackendConnection, ConnectionEvents
 
-log = logging.getLogger("waggledance.android")
+log = logging.getLogger("caerulea.android")
 
 SDK = Build.VERSION.SDK_INT
 
@@ -214,10 +214,10 @@ class AndroidBackend(Backend):
             from . import android_proxies
         except Exception as exc:
             raise BluetoothError(
-                "waggledance's Java classes aren't in this app. Add this to the app's "
+                "caerulea's Java classes aren't in this app. Add this to the app's "
                 "pyproject.toml and rebuild:\n"
                 "build_gradle_extra_content = 'chaquopy.defaultConfig.staticProxy("
-                '"waggledance.backends.android_proxies")\''
+                '"caerulea.backends.android_proxies")\''
             ) from exc
         self._proxies = android_proxies
         if self._context is None:
@@ -270,7 +270,7 @@ class AndroidBackend(Backend):
                 filters.add(ScanFilter.Builder().setServiceUuid(ParcelUuid.fromString(str(u))).build())
         settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
         self._scanner = scanner
-        self._scan_callback = self._proxies.WaggleDanceScanCallback(_ScanHandler(self))
+        self._scan_callback = self._proxies.CaeruleaScanCallback(_ScanHandler(self))
         scanner.startScan(filters, settings, self._scan_callback)
 
     async def stop_scan(self) -> None:
@@ -379,7 +379,7 @@ class _Connection(BackendConnection):
     async def open(self) -> None:
         loop = self.backend.loop
         self._connected = loop.create_future()
-        callback = self.backend._proxies.WaggleDanceGattCallback(_GattHandler(self))
+        callback = self.backend._proxies.CaeruleaGattCallback(_GattHandler(self))
         self._gatt = self.device.connectGatt(self.backend._context, False, callback, BluetoothDevice.TRANSPORT_LE)
         if self._gatt is None:
             raise ConnectionFailed(f"Android refused to connect to {self.address}")

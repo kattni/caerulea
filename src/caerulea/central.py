@@ -13,7 +13,7 @@ from .errors import BluetoothError, DeviceNotFound, NotConnected
 from .model import Advertisement, Characteristic, Descriptor, Properties, Service, _find
 from .uuids import UUIDLike, describe_uuid, normalize_uuid
 
-log = logging.getLogger("waggledance")
+log = logging.getLogger("caerulea")
 
 T = TypeVar("T")
 _CLOSED = object()

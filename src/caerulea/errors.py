@@ -1,4 +1,4 @@
-"""Exceptions raised by waggledance.
+"""Exceptions raised by caerulea.
 
 Timeouts raise the built-in `TimeoutError`, never a subclass of `BluetoothError`.
 """

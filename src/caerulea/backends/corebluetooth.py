@@ -34,7 +34,7 @@ from ..model import Advertisement, Characteristic, Descriptor, Properties, Servi
 from ..uuids import CCCD, describe_uuid, normalize_uuid
 from .base import Backend, BackendConnection, ConnectionEvents
 
-log = logging.getLogger("waggledance.corebluetooth")
+log = logging.getLogger("caerulea.corebluetooth")
 
 _corebluetooth = load_library("CoreBluetooth")
 _libsystem = ctypes.CDLL(None)
@@ -138,7 +138,7 @@ def _descriptor_bytes(descriptor) -> bytes:
     return str(value).encode()
 
 
-class WaggleDanceCentralDelegate(NSObject):
+class CaeruleaCentralDelegate(NSObject):
     backend = objc_property(object)
 
     @objc_method
@@ -180,7 +180,7 @@ def _report(delegate, kind: str, obj, error, value=None) -> None:
         conn.backend.post(conn._done, kind, None if obj is None else _key(obj), _error_info(error), value)
 
 
-class WaggleDancePeripheralDelegate(NSObject):
+class CaeruleaPeripheralDelegate(NSObject):
     connection = objc_property(object)
 
     @objc_method
@@ -243,8 +243,8 @@ class CoreBluetoothBackend(Backend):
 
     async def open(self) -> None:
         self._state_event = asyncio.Event()
-        queue = ObjCInstance(objc_id(_dispatch_queue_create(b"org.beeware.waggledance", None)))
-        self._delegate = WaggleDanceCentralDelegate.alloc().init()
+        queue = ObjCInstance(objc_id(_dispatch_queue_create(b"org.beeware.caerulea", None)))
+        self._delegate = CaeruleaCentralDelegate.alloc().init()
         self._delegate.backend = self
         # Creating the manager is what makes macOS ask the user for permission.
         self._manager = CBCentralManager.alloc().initWithDelegate(self._delegate, queue=queue, options=None)
@@ -367,7 +367,7 @@ class _Connection(BackendConnection):
         self.peripheral = peripheral
         self.identifier = identifier
         self._events = events
-        self._delegate = WaggleDancePeripheralDelegate.alloc().init()
+        self._delegate = CaeruleaPeripheralDelegate.alloc().init()
         self._delegate.connection = self
         peripheral.delegate = self._delegate
         self._pending: tuple[str, int | None, asyncio.Future] | None = None

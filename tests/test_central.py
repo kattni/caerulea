@@ -3,7 +3,7 @@ import uuid
 
 import pytest
 
-from waggledance import (
+from caerulea import (
     AttributeNotFound,
     Central,
     ConnectionFailed,
@@ -12,7 +12,7 @@ from waggledance import (
     Properties,
     normalize_uuid,
 )
-from waggledance.backends.fake import FakeBackend, FakePeripheral
+from caerulea.backends.fake import FakeBackend, FakePeripheral
 
 SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
 RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"

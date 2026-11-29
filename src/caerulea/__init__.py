@@ -1,4 +1,4 @@
-"""waggledance: an asyncio Bluetooth Low Energy central library."""
+"""caerulea: an asyncio Bluetooth Low Energy central library."""
 
 from .central import Central, Connection, Scanner, Subscription
 from .errors import (

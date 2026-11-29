@@ -18,7 +18,11 @@ def default_backend() -> Backend:
         from .corebluetooth import CoreBluetoothBackend
 
         return CoreBluetoothBackend()
+    if sys.platform == "linux":
+        from .bluez import BlueZBackend
+
+        return BlueZBackend()
     raise NotImplementedError(
-        f"waggledance has no backend for {sys.platform!r} yet. BlueZ (Linux) and "
-        "WinRT (Windows) are planned; pass backend=FakeBackend(...) to test without hardware."
+        f"caerulea has no backend for {sys.platform!r} yet. WinRT (Windows) is "
+        "planned; pass backend=FakeBackend(...) to test without hardware."
     )

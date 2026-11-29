@@ -33,7 +33,7 @@ from uuid import UUID
 
 from ..model import Advertisement, Characteristic, Descriptor, Service
 
-log = logging.getLogger("waggledance")
+log = logging.getLogger("caerulea")
 
 
 class ConnectionEvents(Protocol):

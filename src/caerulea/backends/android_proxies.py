@@ -6,7 +6,7 @@ Chaquopy generates when the app is built. Enable them by adding this to the
 app's Briefcase configuration (the same mechanism Toga uses for its WebView):
 
     build_gradle_extra_content = '''
-    chaquopy.defaultConfig.staticProxy("waggledance.backends.android_proxies")
+    chaquopy.defaultConfig.staticProxy("caerulea.backends.android_proxies")
     '''
 
 Chaquopy's generator reads this file's source, so it must contain only
@@ -30,7 +30,7 @@ from java import Override, jint, jvoid, static_proxy
 from java.util import List
 
 
-class WaggleDanceGattCallback(static_proxy(BluetoothGattCallback)):
+class CaeruleaGattCallback(static_proxy(BluetoothGattCallback)):
     def __init__(self, handler):
         self.handler = handler
         super().__init__()
@@ -68,7 +68,7 @@ class WaggleDanceGattCallback(static_proxy(BluetoothGattCallback)):
         self.handler.mtu_changed(mtu, status)
 
 
-class WaggleDanceScanCallback(static_proxy(ScanCallback)):
+class CaeruleaScanCallback(static_proxy(ScanCallback)):
     def __init__(self, handler):
         self.handler = handler
         super().__init__()
