@@ -29,7 +29,8 @@ response as separate events, and peripherals often put their name in the scan
 response. So each report is merged with the latest packet of the other kind
 from the same address: every report after the first exchange carries the name,
 service UUIDs and data from both. Service-UUID filtering happens on the merged
-report, not in the watcher, which would drop the scan responses.
+report, not in the watcher, which would drop the scan responses. Bluetooth 5
+extended advertisements are reported too, on Windows 10 2004 and later.
 
 Connecting: Windows has no connect or disconnect call. A `GattSession` with
 `maintain_connection = True` asks Windows to connect and stay connected, but
@@ -115,6 +116,7 @@ _ERROR_CANCELLED = -2147023673
 
 # BluetoothLEAdvertisementType
 _SCAN_RESPONSE = 4
+_EXTENDED = 5  # The event's is_scan_response and is_connectable say what it is.
 _CONNECTABLE = {0: True, 1: True, 2: False, 3: False}
 
 # Windows.Devices.Bluetooth.BluetoothError, as reported when a scan stops.
@@ -268,7 +270,14 @@ def _packet(args) -> tuple[bool, Advertisement]:
             service_data[UUID(bytes=bytes(reversed(data[:16])))] = data[16:]
         elif data_type == 0x0A and data:  # TX power level
             tx_power = int.from_bytes(data[:1], "little", signed=True)
-    return kind == _SCAN_RESPONSE, Advertisement(
+    if kind == _EXTENDED:
+        scan_response, connectable = (
+            bool(args.is_scan_response),
+            bool(args.is_connectable),
+        )
+    else:
+        scan_response, connectable = kind == _SCAN_RESPONSE, _CONNECTABLE.get(kind)
+    return scan_response, Advertisement(
         identifier=_format_address(args.bluetooth_address),
         name=adv.local_name or None,
         rssi=int(args.raw_signal_strength_in_dbm),
@@ -276,7 +285,7 @@ def _packet(args) -> tuple[bool, Advertisement]:
         manufacturer_data={m.company_id: _bytes(m.data) for m in adv.manufacturer_data},
         service_data=service_data,
         tx_power=tx_power,
-        connectable=_CONNECTABLE.get(kind),
+        connectable=connectable,
         native=args,
     )
 
@@ -351,12 +360,23 @@ class WinRTBackend(Backend):
 
     # Scanning.
 
-    async def start_scan(self, service_uuids: Sequence[UUID]) -> None:
+    async def start_scan(
+        self, service_uuids: Sequence[UUID], *, passive: bool = False
+    ) -> None:
         self._check_radio()
         watcher = BluetoothLEAdvertisementWatcher()
+        # Active scanning asks for scan responses.
         watcher.scanning_mode = (
-            BluetoothLEScanningMode.ACTIVE
-        )  # Ask for scan responses.
+            BluetoothLEScanningMode.PASSIVE
+            if passive
+            else BluetoothLEScanningMode.ACTIVE
+        )
+        # Report Bluetooth 5 extended advertisements, as BlueZ, CoreBluetooth
+        # and (where supported) the Android backend do. Windows 10 2004 added it.
+        try:
+            watcher.allow_extended_advertisements = True
+        except (AttributeError, OSError) as exc:
+            log.debug("This Windows can't report extended advertisements: %s", exc)
         self._watcher_tokens = [
             (
                 watcher.remove_received,

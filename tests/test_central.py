@@ -130,3 +130,40 @@ def test_advertisement_native_is_not_compared_or_shown():
     assert adv.native is wand
     assert adv == dataclasses.replace(adv, native=None)
     assert "native" not in repr(adv)
+
+
+async def test_scans_share_one_backend_scan():
+    uart = FakePeripheral("AA:BB:CC:DD:EE:FF", service_uuids=[SERVICE])
+    battery = FakePeripheral("11:22:33:44:55:66", service_uuids=[0x180F])
+    backend = FakeBackend([uart, battery])
+    async with Central(backend) as central:
+        async with central.scan(
+            service_uuids=[SERVICE], passive=True, timeout=2
+        ) as filtered:
+            async with central.scan(timeout=2) as everything:
+                # Restarted unfiltered, and active since one scan is.
+                assert (backend.scan_uuids, backend.passive) == (frozenset(), False)
+                seen = set()
+                async for adv in everything:
+                    seen.add(adv.identifier)
+                    if len(seen) == 2:
+                        break
+            assert (backend.scan_uuids, backend.passive) == (
+                {normalize_uuid(SERVICE)},
+                True,
+            )
+            # Nothing from the unfiltered scan got through the filter.
+            assert {(await anext(filtered)).identifier for _ in range(5)} == {
+                uart.identifier
+            }
+        assert not backend.scanning
+
+
+async def test_discover_returns_latest_advertisement_per_peripheral():
+    uart = FakePeripheral("AA:BB:CC:DD:EE:FF", rssi=-70)
+    battery = FakePeripheral("11:22:33:44:55:66")
+    async with Central(FakeBackend([uart, battery])) as central:
+        asyncio.get_running_loop().call_later(0.05, setattr, uart, "rssi", -40)
+        found = await central.discover(timeout=0.2)
+    assert sorted(found) == [battery.identifier, uart.identifier]
+    assert found[uart.identifier].rssi == -40

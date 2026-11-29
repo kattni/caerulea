@@ -19,6 +19,9 @@ notifications can't fail.
 CoreBluetooth has no pairing call. The OS pairs on demand, the first time an
 encrypted characteristic is read or written, so `connect(pair=True)` changes
 nothing and `pair()` and `unpair()` aren't supported.
+
+CoreBluetooth always scans actively, so a passive scan raises `BluetoothError`
+rather than quietly sending the scan requests it asked not to send.
 """
 
 from __future__ import annotations
@@ -393,7 +396,13 @@ class CoreBluetoothBackend(Backend):
 
     # Scanning and connecting.
 
-    async def start_scan(self, service_uuids: Sequence[UUID]) -> None:
+    def check_scan(self, *, passive: bool) -> None:
+        if passive:
+            raise BluetoothError("CoreBluetooth can't scan passively")
+
+    async def start_scan(
+        self, service_uuids: Sequence[UUID], *, passive: bool = False
+    ) -> None:
         self._check_state()
         uuids = None
         if service_uuids:

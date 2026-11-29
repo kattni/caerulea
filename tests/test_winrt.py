@@ -253,10 +253,13 @@ def winrt(monkeypatch):
     sys.modules.pop("caerulea.backends.winrt", None)
 
 
-def received(kind, name="", service_uuids=(), manufacturer_data=(), data_sections=()):
+def received(
+    kind, name="", service_uuids=(), manufacturer_data=(), data_sections=(), **fields
+):
     """BluetoothLEAdvertisementReceivedEventArgs. `kind` 0 is an advertising
-    packet, 4 a scan response."""
+    packet, 4 a scan response, 5 an extended advertisement."""
     return ns(
+        **fields,
         bluetooth_address=ADDRESS,
         raw_signal_strength_in_dbm=-60,
         advertisement_type=kind,
@@ -295,6 +298,24 @@ async def test_scan_merges_scan_response(winrt):
     assert second.service_uuids == (SERVICE,)
     assert second.manufacturer_data == {0x0059: b"\x01"}
     assert (second.tx_power, second.connectable, second.rssi) == (-4, True, -60)
+
+
+async def test_passive_scan_reports_extended_advertisements(winrt):
+    async with (
+        Central(winrt.WinRTBackend()) as central,
+        central.scan(passive=True, timeout=1) as scanner,
+    ):
+        watcher = WATCHERS[-1]
+        assert watcher.scanning_mode == ScanningMode.PASSIVE
+        assert watcher.allow_extended_advertisements
+        watcher.fire(
+            "received",
+            received(
+                5, name="TW_WANDBLUE", is_scan_response=False, is_connectable=True
+            ),
+        )
+        adv = await anext(scanner)
+    assert (adv.name, adv.connectable) == ("TW_WANDBLUE", True)
 
 
 async def test_connect_notify_disconnect(winrt):

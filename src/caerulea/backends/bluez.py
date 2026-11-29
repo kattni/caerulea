@@ -13,7 +13,15 @@ here is built from those properties whenever an advertising one changes. The
 discovery filter turns on `DuplicateData`, and its RSSI floor of -127 dBm
 turns off BlueZ's 8 dBm RSSI change threshold (see `device_found_cb()` in
 BlueZ's `src/adapter.c`). Even so, the controller's own duplicate filtering
-may hide some repeated packets.
+may hide some repeated packets. `BlueZBackend(discovery_filter=...)` adds
+BlueZ's other filters.
+
+A passive scan registers an `org.bluez.AdvertisementMonitor1` instead of
+starting discovery, as bleak does. BlueZ's monitors match advertisements
+against "or-patterns" and can't match everything, so passive scanning needs
+`BlueZBackend(or_patterns=...)`. BlueZ reports what a monitor matches through
+the same `Device1` properties, but without `DuplicateData`, so expect a report
+when what a peripheral advertises changes rather than for every packet.
 
 Notifications and read results both arrive as changes to a characteristic's
 `Value` property, and BlueZ emits the change for a read just before it replies
@@ -44,16 +52,28 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import itertools
 import logging
 import os
 import re
 import select
 import socket
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
+from dataclasses import dataclass
+from typing import Annotated, NamedTuple
 from uuid import UUID
 
-from dbus_fast import BusType, Message, MessageType, Variant, unpack_variants
+from dbus_fast import (
+    BusType,
+    Message,
+    MessageType,
+    PropertyAccess,
+    Variant,
+    unpack_variants,
+)
 from dbus_fast.aio import MessageBus
+from dbus_fast.annotations import DBusObjectPath, DBusSignature, DBusStr
+from dbus_fast.service import ServiceInterface, dbus_method, dbus_property
 
 from ..errors import (
     AdapterUnavailable,
@@ -78,6 +98,8 @@ DEVICE = "org.bluez.Device1"
 GATT_SERVICE = "org.bluez.GattService1"
 GATT_CHARACTERISTIC = "org.bluez.GattCharacteristic1"
 GATT_DESCRIPTOR = "org.bluez.GattDescriptor1"
+ADVERTISEMENT_MONITOR = "org.bluez.AdvertisementMonitor1"
+ADVERTISEMENT_MONITOR_MANAGER = "org.bluez.AdvertisementMonitorManager1"
 DBUS = "org.freedesktop.DBus"
 OBJECT_MANAGER = "org.freedesktop.DBus.ObjectManager"
 PROPERTIES = "org.freedesktop.DBus.Properties"
@@ -193,10 +215,105 @@ def _advertisement(path: str, props: dict) -> Advertisement:
     )
 
 
+class OrPattern(NamedTuple):
+    """A pattern for BlueZ's advertisement monitors, which passive scans use.
+    An advertisement matches if it has an AD structure of type `ad_type`
+    whose data holds `content` at `start_position`. For example,
+    `OrPattern(0, 0xFF, b"\\x59\\x00")` matches manufacturer data from Nordic
+    Semiconductor (company ID 0x0059, little-endian).
+
+    See `Patterns` in BlueZ's `doc/org.bluez.AdvertisementMonitor.rst`."""
+
+    start_position: int
+    ad_type: int
+    content: bytes
+
+
+@dataclass(frozen=True)
+class DiscoveryFilter:
+    """BlueZ discovery filters for active scans, passed to
+    `org.bluez.Adapter1.SetDiscoveryFilter`. Leave a field as None to leave
+    the filter off. BlueZ merges the filters of every program that scans, so
+    another program may widen what is reported.
+
+    See `SetDiscoveryFilter` in BlueZ's `doc/org.bluez.Adapter.rst`."""
+
+    #: Report only peripherals heard at this RSSI (dBm) or stronger.
+    rssi: int | None = None
+    #: Report only peripherals whose path loss (advertised TX power minus
+    #: RSSI, in dB) is at most this. Peripherals that don't advertise their TX
+    #: power aren't reported. BlueZ won't take both `rssi` and `pathloss`.
+    pathloss: int | None = None
+    #: Report only peripherals whose address or name starts with this.
+    pattern: str | None = None
+    #: Make the adapter discoverable while scanning.
+    discoverable: bool | None = None
+
+    def __post_init__(self) -> None:
+        if self.rssi is not None and self.pathloss is not None:
+            raise ValueError("BlueZ takes an rssi or a pathloss filter, not both")
+
+
+class _AdvertisementMonitor(ServiceInterface):
+    """The `org.bluez.AdvertisementMonitor1` a passive scan exports. BlueZ
+    reports matching advertisements through `Device1` properties, as in an
+    active scan, so all this does besides describe the patterns is report
+    when BlueZ drops it."""
+
+    def __init__(
+        self,
+        patterns: Iterable[OrPattern],
+        released: Callable[[_AdvertisementMonitor], None],
+    ) -> None:
+        super().__init__(ADVERTISEMENT_MONITOR)
+        self._patterns = [
+            (p.start_position, p.ad_type, bytes(p.content))
+            for p in map(OrPattern._make, patterns)
+        ]
+        self._released = released
+
+    # No `-> None` on these: under `from __future__ import annotations`,
+    # dbus-fast reads the string "None" as the value None, not "no reply".
+
+    @dbus_method()
+    def Release(self):
+        log.debug("BlueZ released the advertisement monitor")
+        self._released(self)
+
+    @dbus_method()
+    def Activate(self):
+        log.debug("BlueZ activated the advertisement monitor")
+
+    @dbus_method()
+    def DeviceFound(self, device: DBusObjectPath):
+        pass
+
+    @dbus_method()
+    def DeviceLost(self, device: DBusObjectPath):
+        pass
+
+    @dbus_property(PropertyAccess.READ)
+    def Type(self) -> DBusStr:
+        return "or_patterns"  # The only type BlueZ has.
+
+    @dbus_property(PropertyAccess.READ)
+    def Patterns(
+        self,
+    ) -> Annotated[list[tuple[int, int, bytes]], DBusSignature("a(yyay)")]:
+        return self._patterns
+
+
 class BlueZBackend(Backend):
     name = "bluez"
 
-    def __init__(self, adapter: str | None = None, *, acquire_notify: bool = False):
+    def __init__(
+        self,
+        adapter: str | None = None,
+        *,
+        acquire_notify: bool = False,
+        discovery_filter: DiscoveryFilter | None = None,
+        or_patterns: Iterable[OrPattern] = (),
+    ):
         """`adapter` names the adapter to use, such as `"hci1"`. By default
         the first one BlueZ lists is used.
 
@@ -207,12 +324,24 @@ class BlueZBackend(Backend):
         arrive during a read aren't held back until it ends. Some devices have
         trouble with it, though, so it's off by default. Characteristics that
         can only indicate, and BlueZ versions without `AcquireNotify`, use
-        `StartNotify` regardless."""
+        `StartNotify` regardless.
+
+        `discovery_filter` adds BlueZ's discovery filters to active scans.
+        `or_patterns` are what passive scans report: advertisements matching
+        any one of them. Passive scans need at least one. Changes to either
+        attribute apply from the next scan start."""
         super().__init__()
         self.adapter = adapter
         self.acquire_notify = acquire_notify
+        self.discovery_filter = discovery_filter
+        self.or_patterns = list(or_patterns)
         self._bus: MessageBus | None = None
         self._adapter_path: str | None = None
+        #: Whether the adapter offers advertisement monitors.
+        self._monitors = False
+        self._monitor: _AdvertisementMonitor | None = None
+        self._monitor_path = ""
+        self._monitor_ids = itertools.count(1)
         #: Why the adapter can't be used right now, or None if it can.
         self._unavailable: str | None = "The BlueZ backend isn't open"
         #: Device1 properties by object path, kept current from signals.
@@ -270,6 +399,7 @@ class BlueZBackend(Backend):
             else:
                 raise AdapterUnavailable("This computer has no Bluetooth adapter")
             self._adapter_path = path
+            self._monitors = ADVERTISEMENT_MONITOR_MANAGER in objects[path]
             self._devices = {
                 p: interfaces[DEVICE]
                 for p, interfaces in objects.items()
@@ -288,6 +418,7 @@ class BlueZBackend(Backend):
 
     async def close(self) -> None:
         self._scanning = False
+        self._monitor = None
         self._unavailable = "The BlueZ backend is closed"
         # Any left are ones the core gave up waiting for.
         for conn in list(self._connections.values()):
@@ -403,6 +534,7 @@ class BlueZBackend(Backend):
             if DEVICE in interfaces:
                 self._device_changed(path, interfaces[DEVICE])
             elif ADAPTER in interfaces and path == self._adapter_path:
+                self._monitors = ADVERTISEMENT_MONITOR_MANAGER in interfaces
                 self._unavailable = (
                     None
                     if interfaces[ADAPTER].get("Powered")
@@ -475,8 +607,27 @@ class BlueZBackend(Backend):
 
     # Scanning.
 
-    async def start_scan(self, service_uuids: Sequence[UUID]) -> None:
+    def check_scan(self, *, passive: bool) -> None:
+        if passive and not self.or_patterns:
+            raise BluetoothError(
+                "Passive scanning with BlueZ needs at least one or-pattern: "
+                "pass BlueZBackend(or_patterns=[...])"
+            )
+        if passive and not self._monitors:
+            raise BluetoothError(
+                "Passive scanning needs BlueZ's advertisement monitors, which "
+                "this adapter doesn't offer. They need BlueZ 5.56 or later and "
+                "Linux 5.10 or later, and some BlueZ versions only offer them "
+                "when bluetoothd runs with --experimental."
+            )
+
+    async def start_scan(
+        self, service_uuids: Sequence[UUID], *, passive: bool = False
+    ) -> None:
         self._check_adapter()
+        if passive:
+            await self._start_monitor(service_uuids)
+            return
         scan_filter = {
             "Transport": Variant("s", "le"),
             "DuplicateData": Variant("b", True),
@@ -484,6 +635,16 @@ class BlueZBackend(Backend):
         }
         if service_uuids:
             scan_filter["UUIDs"] = Variant("as", [str(u) for u in service_uuids])
+        if (extra := self.discovery_filter) is not None:
+            if extra.rssi is not None:
+                scan_filter["RSSI"] = Variant("n", extra.rssi)
+            if extra.pathloss is not None:
+                del scan_filter["RSSI"]  # BlueZ refuses both.
+                scan_filter["Pathloss"] = Variant("q", extra.pathloss)
+            if extra.pattern is not None:
+                scan_filter["Pattern"] = Variant("s", extra.pattern)
+            if extra.discoverable is not None:
+                scan_filter["Discoverable"] = Variant("b", extra.discoverable)
         await self._call(
             self._adapter_path,
             ADAPTER,
@@ -507,17 +668,61 @@ class BlueZBackend(Backend):
             self._scanning = False
             raise
 
+    async def _start_monitor(self, service_uuids: Sequence[UUID]) -> None:
+        monitor = _AdvertisementMonitor(self.or_patterns, self._monitor_released)
+        path = f"/org/caerulea/monitor{next(self._monitor_ids)}"
+        self._scan_uuids = set(service_uuids)
+        self._monitor, self._monitor_path = monitor, path
+        self._scanning = True
+        try:
+            # RegisterMonitor takes the root of an object tree. bleak found
+            # BlueZ only notices a monitor exported after registering.
+            await self._call(
+                self._adapter_path,
+                ADVERTISEMENT_MONITOR_MANAGER,
+                "RegisterMonitor",
+                "o",
+                [path],
+                what="Couldn't start a passive scan",
+            )
+            self._bus.export(path, monitor)
+        except BaseException:
+            self._scanning = False
+            self._monitor = None
+            raise
+
+    def _monitor_released(self, monitor: _AdvertisementMonitor) -> None:
+        """BlueZ dropped a monitor. If it's the running scan's, BlueZ wasn't
+        asked to: the monitor couldn't be activated, or the adapter went away."""
+        if monitor is self._monitor:
+            self.emit_scan_error(
+                BluetoothError("Scanning stopped: BlueZ dropped the passive scan")
+            )
+
     async def stop_scan(self) -> None:
         if not self._scanning:
             return
         self._scanning = False
+        monitor, self._monitor = self._monitor, None
         try:
-            await self._call(
-                self._adapter_path,
-                ADAPTER,
-                "StopDiscovery",
-                what="Couldn't stop scanning",
-            )
+            if monitor is None:
+                await self._call(
+                    self._adapter_path,
+                    ADAPTER,
+                    "StopDiscovery",
+                    what="Couldn't stop scanning",
+                )
+            else:
+                if self._bus is not None:
+                    self._bus.unexport(self._monitor_path, monitor)
+                await self._call(
+                    self._adapter_path,
+                    ADVERTISEMENT_MONITOR_MANAGER,
+                    "UnregisterMonitor",
+                    "o",
+                    [self._monitor_path],
+                    what="Couldn't stop the passive scan",
+                )
         except BluetoothError as exc:  # The adapter may have gone away meanwhile.
             log.debug("%s", exc)
 

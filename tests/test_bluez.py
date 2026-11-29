@@ -13,7 +13,7 @@ import pytest
 
 pytest.importorskip("dbus_fast")
 
-from dbus_fast import Message, Variant
+from dbus_fast import Message, Variant, unpack_variants
 from dbus_fast._private.unmarshaller import Unmarshaller
 
 from caerulea import Central, ConnectionFailed, Properties, normalize_uuid
@@ -44,6 +44,9 @@ class FakeBlueZ:
     def __init__(self):
         self.handlers = []
         self.serial = 0
+        self.discovery_filter = None
+        self.monitors = []
+        self.exported = {}
         self.values = {RX: b"\x00", TX: b""}
         #: bluetoothd's ends of AcquireNotify sockets, by characteristic path.
         self.notify_sockets = {}
@@ -109,6 +112,14 @@ class FakeBlueZ:
     def disconnect(self):
         if not self.closed.done():
             self.closed.set_result(None)
+
+    def export(self, path, interface):
+        self.exported[path] = interface
+        if path in self.monitors:  # BlueZ activates it, and it matches.
+            self.found()
+
+    def unexport(self, path, interface=None):
+        del self.exported[path]
 
     async def call(self, msg):
         msg.serial = self._next_serial()
@@ -176,9 +187,18 @@ class FakeBlueZ:
         return "a{oa{sa{sv}}}", [self.objects]
 
     def do_SetDiscoveryFilter(self, msg):
-        pass
+        self.discovery_filter = unpack_variants(msg.body[0])
 
     def do_StartDiscovery(self, msg):
+        self.found()
+
+    def do_RegisterMonitor(self, msg):
+        self.monitors.append(msg.body[0])
+
+    def do_UnregisterMonitor(self, msg):
+        self.monitors.remove(msg.body[0])
+
+    def found(self):
         self.objects[DEV] = {bluez.DEVICE: self.device}
         self.emit(
             "/",
@@ -306,3 +326,28 @@ async def test_pair_and_unpair(fake):
         assert DEV not in fake.objects
         assert not conn.is_connected
         assert conn.disconnect_error is None
+
+
+async def test_discovery_filter(fake):
+    extra = bluez.DiscoveryFilter(pathloss=80, pattern="TW_", discoverable=False)
+    async with Central(bluez.BlueZBackend(discovery_filter=extra)) as central:
+        await central.find(name="TW_WANDBLUE", timeout=1)
+    assert fake.discovery_filter == {
+        "Transport": "le",
+        "DuplicateData": True,
+        "Pathloss": 80,
+        "Pattern": "TW_",
+        "Discoverable": False,
+    }
+
+
+async def test_passive_scan_uses_an_advertisement_monitor(fake):
+    fake.objects["/org/bluez/hci0"][bluez.ADVERTISEMENT_MONITOR_MANAGER] = {}
+    pattern = bluez.OrPattern(0, 0xFF, b"\x59\x00")
+    async with Central(bluez.BlueZBackend(or_patterns=[pattern])) as central:
+        async with central.scan(passive=True, timeout=1) as scanner:
+            [path] = fake.monitors
+            monitor = fake.exported[path]
+            assert (monitor.Type, monitor.Patterns) == ("or_patterns", [pattern])
+            assert (await anext(scanner)).name == "TW_WANDBLUE"
+        assert fake.monitors == [] and fake.exported == {}

@@ -11,6 +11,11 @@ What the core guarantees to a backend:
   `disconnected`.
 * An operation that times out or is cancelled is cancelled with
   `CancelledError`. The backend must clear its pending slot when that happens.
+* At most one scan runs at a time. The core runs every `Scanner` on it,
+  stopping and restarting it with the union of their options as they come and
+  go, and filters advertisements for each scanner itself. So a backend may
+  report more than it was asked for, and `stop_scan()` is called before each
+  restart.
 
 What a backend must do:
 
@@ -96,12 +101,24 @@ class Backend(abc.ABC):
     async def close(self) -> None:  # noqa: B027
         """Release the adapter. Connections are already closed when this runs."""
 
+    def check_scan(self, *, passive: bool) -> None:  # noqa: B027
+        """Raise `BluetoothError` if this backend can't run a scan with these
+        options. The core calls it for every scan, before `start_scan()`, even
+        one that joins a scan already running with other options, so the same
+        request fails the same way whatever else is scanning."""
+
     @abc.abstractmethod
-    async def start_scan(self, service_uuids: Sequence[UUID]) -> None:
+    async def start_scan(
+        self, service_uuids: Sequence[UUID], *, passive: bool = False
+    ) -> None:
         """Start reporting advertisements through `emit_advertisement()`.
 
         An empty `service_uuids` means every peripheral. Report every
-        advertising packet, not just the first per peripheral."""
+        advertising packet, not just the first per peripheral.
+
+        `passive` means listen without sending scan requests, so no scan
+        responses arrive. It is only true if `check_scan(passive=True)`
+        passed."""
 
     @abc.abstractmethod
     async def stop_scan(self) -> None: ...
