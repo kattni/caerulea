@@ -256,6 +256,8 @@ class _FakeConnection(BackendConnection):
         self._events = events
         self._busy = False
         self._notifying: set[FakeCharacteristic] = set()
+        #: The "OS's" copy of each value, from the last read or notification.
+        self._cache: dict[FakeCharacteristic | FakeDescriptor, bytes] = {}
         self._model: dict[FakeCharacteristic, Characteristic] = {}
         self.mtu = peripheral.mtu
         self.services = []
@@ -291,12 +293,16 @@ class _FakeConnection(BackendConnection):
         finally:
             self._busy = False
 
-    async def read(self, characteristic: Characteristic) -> bytes:
+    async def read(self, characteristic: Characteristic, cached: bool = False) -> bytes:
         fc: FakeCharacteristic = characteristic.native
+        if cached and fc in self._cache:
+            return self._cache[fc]
         async with self._gatt():
             if Properties.READ not in fc.properties:
                 raise GattError("Read not permitted", 0x02)
-            return fc.on_read() if fc.on_read else fc.value
+            value = fc.on_read() if fc.on_read else fc.value
+            self._cache[fc] = value
+            return value
 
     async def write(
         self, characteristic: Characteristic, data: bytes, with_response: bool
@@ -313,9 +319,15 @@ class _FakeConnection(BackendConnection):
             if fc.on_write:
                 fc.on_write(data)
 
-    async def read_descriptor(self, descriptor: Descriptor) -> bytes:
+    async def read_descriptor(
+        self, descriptor: Descriptor, cached: bool = False
+    ) -> bytes:
+        fd: FakeDescriptor = descriptor.native
+        if cached and fd in self._cache:
+            return self._cache[fd]
         async with self._gatt():
-            return descriptor.native.value
+            self._cache[fd] = fd.value
+            return fd.value
 
     async def write_descriptor(self, descriptor: Descriptor, data: bytes) -> None:
         async with self._gatt():
@@ -343,6 +355,7 @@ class _FakeConnection(BackendConnection):
 
     def _notify(self, fc: FakeCharacteristic, data: bytes) -> None:
         if fc in self._notifying:
+            self._cache[fc] = data
             self._backend.post(self._events.notification, self._model[fc], data)
 
     def _closed(self, error: BaseException | None) -> None:

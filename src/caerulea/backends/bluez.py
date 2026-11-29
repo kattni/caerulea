@@ -692,9 +692,25 @@ class _Connection(BackendConnection):
         if self._closed:
             raise NotConnected(f"{self.address} is disconnected")
 
-    async def read(self, characteristic: Characteristic) -> bytes:
+    async def _cached(self, path: str, interface: str) -> bytes:
+        """BlueZ's copy of a value, from its `Value` property. It's empty
+        until BlueZ has one."""
+        body = await self.backend._call(
+            path,
+            PROPERTIES,
+            "Get",
+            "ss",
+            [interface, "Value"],
+            what="Reading the cached value failed",
+            error=GattError,
+        )
+        return bytes(body[0].value)
+
+    async def read(self, characteristic: Characteristic, cached: bool = False) -> bytes:
         self._check_open()
         path = characteristic.native
+        if cached and (value := await self._cached(path, GATT_CHARACTERISTIC)):
+            return value
         hold = self._holds.setdefault(path, _ReadHold())
         hold.reads += 1
         call = asyncio.ensure_future(
@@ -745,8 +761,12 @@ class _Connection(BackendConnection):
             error=GattError,
         )
 
-    async def read_descriptor(self, descriptor: Descriptor) -> bytes:
+    async def read_descriptor(
+        self, descriptor: Descriptor, cached: bool = False
+    ) -> bytes:
         self._check_open()
+        if cached and (value := await self._cached(descriptor.native, GATT_DESCRIPTOR)):
+            return value
         body = await self.backend._call(
             descriptor.native,
             GATT_DESCRIPTOR,

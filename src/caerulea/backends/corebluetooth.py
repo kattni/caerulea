@@ -579,8 +579,10 @@ class _Connection(BackendConnection):
 
     # GATT operations.
 
-    async def read(self, characteristic: Characteristic) -> bytes:
+    async def read(self, characteristic: Characteristic, cached: bool = False) -> bytes:
         c = characteristic.native
+        if cached and (value := c.value) is not None:
+            return py_from_ns(value)
         return await self._wait(
             "read", c, lambda: self.peripheral.readValueForCharacteristic(c)
         )
@@ -604,8 +606,12 @@ class _Connection(BackendConnection):
             await self._ready_to_send.wait()
         self.peripheral.writeValue(value, forCharacteristic=c, type=WITHOUT_RESPONSE)
 
-    async def read_descriptor(self, descriptor: Descriptor) -> bytes:
+    async def read_descriptor(
+        self, descriptor: Descriptor, cached: bool = False
+    ) -> bytes:
         d = descriptor.native
+        if cached and d.value is not None:
+            return _descriptor_bytes(d)
         return await self._wait(
             "read_descriptor", d, lambda: self.peripheral.readValueForDescriptor(d)
         )

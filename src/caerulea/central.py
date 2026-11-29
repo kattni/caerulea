@@ -470,12 +470,27 @@ class Connection:
     # GATT operations.
 
     async def read(
-        self, characteristic: Characteristic | UUIDLike, *, timeout: float | None = 10.0
+        self,
+        characteristic: Characteristic | UUIDLike,
+        *,
+        cached: bool = False,
+        timeout: float | None = 10.0,
     ) -> bytes:
+        """Read a value from the peripheral.
+
+        `cached=True` returns the OS's own copy of the value instead, without
+        asking the peripheral: usually the last value read or notified,
+        through any app. Where the OS has no copy, it reads from the
+        peripheral after all. BlueZ's copy is empty until it has one, so on
+        Linux an empty value is always read again."""
         ch = self._char(characteristic)
         backend = self._require()
         return await self._run(
-            f"Reading {describe_uuid(ch.uuid)}", backend.read, ch, timeout=timeout
+            f"Reading {describe_uuid(ch.uuid)}",
+            backend.read,
+            ch,
+            cached,
+            timeout=timeout,
         )
 
     async def write(
@@ -516,13 +531,19 @@ class Connection:
         )
 
     async def read_descriptor(
-        self, descriptor: Descriptor, *, timeout: float | None = 10.0
+        self,
+        descriptor: Descriptor,
+        *,
+        cached: bool = False,
+        timeout: float | None = 10.0,
     ) -> bytes:
+        """Read a descriptor's value. `cached` works as it does for `read()`."""
         backend = self._require()
         return await self._run(
             f"Reading descriptor {describe_uuid(descriptor.uuid)}",
             backend.read_descriptor,
             descriptor,
+            cached,
             timeout=timeout,
         )
 

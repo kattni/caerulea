@@ -50,6 +50,7 @@ class FakeBlueZ:
         self.handlers = []
         self.serial = 0
         self.values = {RX: b"\x00", TX: b""}
+        self.cached = {}  # Each Value property: the last value read or notified.
         self.device = {
             "Address": Variant("s", ADDRESS),
             "Name": Variant("s", "TW_WANDBLUE"),
@@ -146,6 +147,7 @@ class FakeBlueZ:
         )
 
     def notify(self, path, value):
+        self.cached[path] = value
         self.changed(path, bluez.GATT_CHARACTERISTIC, Value=Variant("ay", value))
 
     def drop(
@@ -164,6 +166,9 @@ class FakeBlueZ:
 
     def do_AddMatch(self, msg):
         pass
+
+    def do_Get(self, msg):
+        return "v", [Variant("ay", self.cached.get(msg.path, b""))]
 
     def do_GetManagedObjects(self, msg):
         return "a{oa{sa{sv}}}", [self.objects]
@@ -269,6 +274,16 @@ async def test_connected_peripherals(fake):
         [adv] = await central.connected_peripherals()
         assert (adv.identifier, adv.name) == (ADDRESS, "TW_WANDBLUE")
         assert await central.connected_peripherals(service_uuids=[0x180F]) == []
+
+
+async def test_cached_read(fake):
+    async with Central(bluez.BlueZBackend()) as central:
+        conn = await central.connect(await central.find(name="TW_WANDBLUE", timeout=1))
+        # BlueZ has no copy yet, so this reads from the peripheral.
+        assert await conn.read(RX_UUID, cached=True) == b"\x00"
+        fake.values[RX] = b"\x01"
+        assert await conn.read(RX_UUID, cached=True) == b"\x00"
+        assert await conn.read(RX_UUID) == b"\x01"
 
 
 async def test_peripheral_disconnects(fake):

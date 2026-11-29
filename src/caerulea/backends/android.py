@@ -643,8 +643,11 @@ class _Connection(BackendConnection):
 
     # GATT operations.
 
-    async def read(self, characteristic: Characteristic) -> bytes:
+    async def read(self, characteristic: Characteristic, cached: bool = False) -> bytes:
         c = characteristic.native
+        # Android keeps the last value read, written or notified on the object.
+        if cached and (value := c.getValue()) is not None:
+            return _bytes(value)
         return await self._wait(
             "read", c.getInstanceId(), lambda: self._gatt.readCharacteristic(c)
         )
@@ -665,8 +668,12 @@ class _Connection(BackendConnection):
         # Android reports writes without response too, once they are queued.
         await self._wait("write", c.getInstanceId(), start)
 
-    async def read_descriptor(self, descriptor: Descriptor) -> bytes:
+    async def read_descriptor(
+        self, descriptor: Descriptor, cached: bool = False
+    ) -> bytes:
         d = descriptor.native
+        if cached and (value := d.getValue()) is not None:
+            return _bytes(value)
         return await self._wait(
             "read_descriptor", _descriptor_key(d), lambda: self._gatt.readDescriptor(d)
         )

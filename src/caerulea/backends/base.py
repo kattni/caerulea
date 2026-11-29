@@ -144,7 +144,9 @@ class BackendConnection(abc.ABC):
     mtu: int = 23
 
     @abc.abstractmethod
-    async def read(self, characteristic: Characteristic) -> bytes: ...
+    async def read(self, characteristic: Characteristic, cached: bool = False) -> bytes:
+        """Read a value. If `cached`, return the OS's own copy of it instead,
+        without asking the peripheral, unless the OS has none."""
 
     @abc.abstractmethod
     async def write(
@@ -152,7 +154,10 @@ class BackendConnection(abc.ABC):
     ) -> None: ...
 
     @abc.abstractmethod
-    async def read_descriptor(self, descriptor: Descriptor) -> bytes: ...
+    async def read_descriptor(
+        self, descriptor: Descriptor, cached: bool = False
+    ) -> bytes:
+        """Read a value, or with `cached`, the OS's copy, as `read()` does."""
 
     @abc.abstractmethod
     async def write_descriptor(self, descriptor: Descriptor, data: bytes) -> None: ...

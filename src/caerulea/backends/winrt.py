@@ -722,11 +722,10 @@ class _Connection(BackendConnection):
 
     # GATT operations.
 
-    async def read(self, characteristic: Characteristic) -> bytes:
+    async def read(self, characteristic: Characteristic, cached: bool = False) -> bytes:
         c = characteristic.native
-        result = await self._call(
-            lambda: c.read_value_async(BluetoothCacheMode.UNCACHED)
-        )
+        mode = BluetoothCacheMode.CACHED if cached else BluetoothCacheMode.UNCACHED
+        result = await self._call(lambda: c.read_value_async(mode))
         return _bytes(
             _check(result, f"Reading {describe_uuid(characteristic.uuid)}").value
         )
@@ -745,11 +744,12 @@ class _Connection(BackendConnection):
         )
         _check(result, f"Writing {describe_uuid(characteristic.uuid)}")
 
-    async def read_descriptor(self, descriptor: Descriptor) -> bytes:
+    async def read_descriptor(
+        self, descriptor: Descriptor, cached: bool = False
+    ) -> bytes:
         d = descriptor.native
-        result = await self._call(
-            lambda: d.read_value_async(BluetoothCacheMode.UNCACHED)
-        )
+        mode = BluetoothCacheMode.CACHED if cached else BluetoothCacheMode.UNCACHED
+        result = await self._call(lambda: d.read_value_async(mode))
         return _bytes(
             _check(result, f"Reading descriptor {describe_uuid(descriptor.uuid)}").value
         )
