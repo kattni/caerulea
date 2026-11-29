@@ -15,6 +15,19 @@ like the read's result. Such a value ends the read unless a subscriber's
 `is_notification` function (see `Connection.subscribe()`) says it is a
 notification. A value that comes with an error always ends the read, since
 notifications can't fail.
+
+When the core abandons an operation, because it timed out or was cancelled,
+CoreBluetooth has already sent the request and still delivers the reply later.
+Either the peripheral replies or, after ATT's 30-second transaction timeout,
+the link drops, so each abandoned operation is owed exactly one reply until
+disconnection. Replies come in the order the requests were sent, so the next
+reply of the same kind for the same attribute is the abandoned one's, and is
+dropped rather than taken as a later operation's result. For a read, that
+reply is again indistinguishable from a notification: the first value that
+arrives afterwards, and that no `is_notification` function claims, is taken as
+the late reply and dropped, even if it was really a notification. Dropping one
+notification is the lesser harm; the alternative hands the stale value to
+subscribers, or to the next read, as if it were new.
 """
 
 from __future__ import annotations
@@ -23,6 +36,7 @@ import asyncio
 import ctypes
 import itertools
 import logging
+from collections import Counter
 from collections.abc import Callable, Sequence
 from uuid import UUID
 
@@ -456,6 +470,9 @@ class _Connection(BackendConnection):
         self._delegate.connection = self
         peripheral.delegate = self._delegate
         self._pending: tuple[str, int | None, asyncio.Future] | None = None
+        # Replies still owed to abandoned operations, by (kind, key); see the
+        # module docstring.
+        self._abandoned: Counter[tuple[str, int | None]] = Counter()
         self._ready_to_send = asyncio.Event()
         self._characteristics: dict[int, Characteristic] = {}
         self._closed = False
@@ -468,15 +485,25 @@ class _Connection(BackendConnection):
         if self._closed:
             raise NotConnected(f"{self.identifier} is disconnected")
         future = self.backend.loop.create_future()
-        self._pending = (kind, None if obj is None else _key(obj), future)
+        key = None if obj is None else _key(obj)
+        self._pending = (kind, key, future)
         start()
         try:
             return await future
         finally:
+            # Still pending means neither a reply nor a disconnection ended
+            # the operation: it was cancelled, and its reply is still to come.
+            # Free the slot for the next operation, but remember to drop that
+            # reply when it arrives.
             if self._pending is not None and self._pending[2] is future:
                 self._pending = None
+                self._abandoned[kind, key] += 1
 
     def _done(self, kind: str, key: int | None, info: ErrorInfo | None, value) -> None:
+        if self._abandoned[kind, key]:
+            self._abandoned[kind, key] -= 1
+            log.debug("Dropping the late reply to an abandoned %s", kind)
+            return
         pending = self._pending
         if pending is None or pending[0] != kind or pending[1] != key:
             log.debug("Ignoring unexpected %s callback", kind)
@@ -492,17 +519,15 @@ class _Connection(BackendConnection):
 
     def _value_updated(self, key: int, data: bytes, info: ErrorInfo | None) -> None:
         # CoreBluetooth reports read results and notifications the same way;
-        # see the module docstring.
+        # see the module docstring. A reply is due if a read is in flight or
+        # was abandoned, and `_done()` gives it to whichever was sent first.
         ch = self._characteristics.get(key)
         pending = self._pending
-        if (
-            pending is not None
-            and pending[:2] == ("read", key)
-            and (
-                info is not None
-                or ch is None
-                or not self._events.is_notification(ch, data)
-            )
+        reply_due = self._abandoned["read", key] or (
+            pending is not None and pending[:2] == ("read", key)
+        )
+        if reply_due and (
+            info is not None or ch is None or not self._events.is_notification(ch, data)
         ):
             self._done("read", key, info, data)
         elif info is not None:
@@ -523,6 +548,7 @@ class _Connection(BackendConnection):
             self._pending = None
             if not future.done():
                 future.set_exception(NotConnected(f"{self.identifier} disconnected"))
+        self._abandoned.clear()  # No more replies are coming.
         self._detach()
         self._events.disconnected(reason)
 

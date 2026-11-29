@@ -96,3 +96,14 @@ async def test_notification_during_read():
             peripheral.on_read = [b"\x01", b"98.6*F\r\n"]
             assert await conn.read(TX_UUID) == b"98.6*F\r\n"
             assert await updates.get(timeout=1) == b"\x01"
+
+
+async def test_late_reply_to_abandoned_read():
+    peripheral = FakePeripheral()
+    async with Central(FakeBackend(peripheral)) as central:
+        conn = await central.connect(IDENTIFIER)
+        with pytest.raises(TimeoutError):
+            await conn.read(TX_UUID, timeout=0.01)
+        # The abandoned read's reply arrives late, just before the next read's.
+        peripheral.on_read = [b"stale", b"fresh"]
+        assert await conn.read(TX_UUID) == b"fresh"

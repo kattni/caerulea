@@ -10,6 +10,8 @@ What the core guarantees to a backend:
   `disconnected`.
 * An operation that times out or is cancelled is cancelled with
   `CancelledError`. The backend must clear its pending slot when that happens.
+  If the platform still delivers the abandoned operation's reply later, the
+  backend must not let it complete a later operation.
 
 What a backend must do:
 
@@ -22,7 +24,8 @@ What a backend must do:
   `ConnectionEvents.disconnected()`.
 * Where the platform reports read results and notifications the same way, as
   CoreBluetooth does, ask `ConnectionEvents.is_notification()` about each
-  value that arrives while a read of that characteristic is in flight.
+  value that arrives while a read of that characteristic is in flight, or
+  while the late reply to an abandoned one is still due.
 """
 
 from __future__ import annotations
@@ -46,8 +49,9 @@ class ConnectionEvents(Protocol):
 
     def is_notification(self, characteristic: Characteristic, data: bytes) -> bool:
         """Whether `data`, which arrived while a read of `characteristic` was
-        in flight, is a notification rather than the read's result. False
-        means no subscriber knows, and the value should end the read."""
+        in flight or the late reply to an abandoned one was due, is a
+        notification rather than a read's reply. False means no subscriber
+        knows, and the value should be taken as the reply."""
         ...
 
     def disconnected(self, error: BaseException | None) -> None: ...
