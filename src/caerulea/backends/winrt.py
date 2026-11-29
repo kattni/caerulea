@@ -31,6 +31,10 @@ from the same address: every report after the first exchange carries the name,
 service UUIDs and data from both. Service-UUID filtering happens on the merged
 report, not in the watcher, which would drop the scan responses.
 
+Unknown peripherals: Windows can only make an object for a peripheral it
+knows, usually from a scan, so `connect()` raises `UnknownDevice` for any
+other and the core scans for it.
+
 Connecting: Windows has no connect or disconnect call. A `GattSession` with
 `maintain_connection = True` asks Windows to connect and stay connected, but
 Windows may not connect until there is a GATT request, so service discovery
@@ -86,7 +90,7 @@ from ..errors import (
 )
 from ..model import Advertisement, Characteristic, Descriptor, Properties, Service
 from ..uuids import CCCD, describe_uuid, normalize_uuid
-from .base import Backend, BackendConnection, ConnectionEvents
+from .base import Backend, BackendConnection, ConnectionEvents, UnknownDevice
 
 log = logging.getLogger("caerulea.winrt")
 
@@ -453,9 +457,7 @@ class _Connection(BackendConnection):
                 lambda: BluetoothLEDevice.from_bluetooth_address_async(self.address)
             )
             if device is None:
-                raise DeviceNotFound(
-                    f"Windows doesn't know {self.identifier}; scan for it first"
-                )
+                raise UnknownDevice(f"Windows doesn't know {self.identifier}")
             self._device = device
             session = await self._call(
                 lambda: GattSession.from_device_id_async(device.bluetooth_device_id)

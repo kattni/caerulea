@@ -31,9 +31,16 @@ from collections.abc import Callable, Sequence
 from typing import Protocol
 from uuid import UUID
 
+from ..errors import DeviceNotFound
 from ..model import Advertisement, Characteristic, Descriptor, Service
 
 log = logging.getLogger("caerulea")
+
+
+class UnknownDevice(DeviceNotFound):
+    """Raised by `Backend.connect()` when the identifier is valid but the OS
+    can't connect to the peripheral until a scan has seen it. The core then
+    scans for it and tries once more."""
 
 
 class ConnectionEvents(Protocol):
@@ -101,6 +108,10 @@ class Backend(abc.ABC):
         self, identifier: str, events: ConnectionEvents
     ) -> BackendConnection:
         """Connect and discover the whole GATT table before returning.
+
+        Raise `DeviceNotFound` at once if `identifier` isn't valid on this
+        platform, and `UnknownDevice` if it is but the OS can't connect to the
+        peripheral before a scan has seen it.
 
         If cancelled, abandon the attempt so the peripheral is not left
         connected."""

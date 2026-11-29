@@ -4,9 +4,15 @@ from __future__ import annotations
 
 import sys
 
-from .base import Backend, BackendConnection, ConnectionEvents
+from .base import Backend, BackendConnection, ConnectionEvents, UnknownDevice
 
-__all__ = ["Backend", "BackendConnection", "ConnectionEvents", "default_backend"]
+__all__ = [
+    "Backend",
+    "BackendConnection",
+    "ConnectionEvents",
+    "UnknownDevice",
+    "default_backend",
+]
 
 
 def default_backend() -> Backend:

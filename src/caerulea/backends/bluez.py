@@ -22,8 +22,9 @@ characteristic is in flight, its `Value` changes are held back. When the read
 returns, one held value equal to the result is dropped as the read's echo and
 the rest are delivered as notifications.
 
-Peripherals are identified by MAC address. BlueZ must already know a
-peripheral to connect to it, which in practice means scanning for it first.
+Peripherals are identified by MAC address. BlueZ only connects to a
+peripheral it knows, which in practice means one it has seen in a scan, so
+`connect()` raises `UnknownDevice` for any other and the core scans for it.
 
 The user needs permission to talk to `org.bluez` on the system bus. Most
 distributions allow it by default; some limit it to the `bluetooth` group.
@@ -52,7 +53,7 @@ from ..errors import (
 )
 from ..model import Advertisement, Characteristic, Descriptor, Properties, Service
 from ..uuids import CCCD, describe_uuid, normalize_uuid
-from .base import Backend, BackendConnection, ConnectionEvents
+from .base import Backend, BackendConnection, ConnectionEvents, UnknownDevice
 
 log = logging.getLogger("caerulea.bluez")
 
@@ -478,7 +479,7 @@ class BlueZBackend(Backend):
             raise DeviceNotFound(f"{identifier} isn't a Bluetooth address")
         path = f"{self._adapter_path}/dev_{address.replace(':', '_')}"
         if path not in self._devices:
-            raise DeviceNotFound(f"BlueZ doesn't know {identifier}; scan for it first")
+            raise UnknownDevice(f"BlueZ doesn't know {identifier}")
         if path in self._connections:
             raise ConnectionFailed(f"Already connected or connecting to {identifier}")
         conn = _Connection(self, path, address, events)

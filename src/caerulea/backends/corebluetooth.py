@@ -7,6 +7,9 @@ delegates convert Objective-C values to Python ones on that thread and
 
 Apple platforms hide MAC addresses: `Advertisement.identifier` is a UUID that
 CoreBluetooth assigns per host.
+
+CoreBluetooth only connects to a peripheral this host has seen, so `connect()`
+raises `UnknownDevice` for any other and the core scans for it.
 """
 
 from __future__ import annotations
@@ -41,7 +44,7 @@ from ..errors import (
 )
 from ..model import Advertisement, Characteristic, Descriptor, Properties, Service
 from ..uuids import CCCD, describe_uuid, normalize_uuid
-from .base import Backend, BackendConnection, ConnectionEvents
+from .base import Backend, BackendConnection, ConnectionEvents, UnknownDevice
 
 log = logging.getLogger("caerulea.corebluetooth")
 
@@ -396,22 +399,23 @@ class CoreBluetoothBackend(Backend):
     def _retrieve(self, identifier: str):
         nsuuid = NSUUID.alloc().initWithUUIDString(identifier)
         if nsuuid is None:
-            return None
+            raise DeviceNotFound(
+                f"{identifier} isn't a peripheral identifier, which on Apple "
+                "platforms is a UUID"
+            )
         for peripheral in self._manager.retrievePeripheralsWithIdentifiers(
             ns_from_py([nsuuid])
         ):
             return peripheral
-        return None
+        raise UnknownDevice(f"This computer hasn't seen {identifier}")
 
     async def connect(
         self, identifier: str, events: ConnectionEvents
     ) -> BackendConnection:
         self._check_state()
         peripheral = self._peripherals.get(identifier) or self._retrieve(identifier)
-        if peripheral is None:
-            raise DeviceNotFound(
-                f"{identifier} hasn't been seen by this computer; scan for it first"
-            )
+        # The delegates report the identifier in CoreBluetooth's own case.
+        identifier = _identifier(peripheral)
         if identifier in self._connecting or identifier in self._connections:
             raise ConnectionFailed(f"Already connected or connecting to {identifier}")
         conn = _Connection(self, peripheral, identifier, events)

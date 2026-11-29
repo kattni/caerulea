@@ -15,7 +15,13 @@ pytest.importorskip("dbus_fast")
 from dbus_fast import Message, Variant
 from dbus_fast._private.unmarshaller import Unmarshaller
 
-from caerulea import Central, ConnectionFailed, Properties, normalize_uuid
+from caerulea import (
+    Central,
+    ConnectionFailed,
+    DeviceNotFound,
+    Properties,
+    normalize_uuid,
+)
 from caerulea.backends import bluez
 
 ADDRESS = "AA:BB:CC:DD:EE:FF"
@@ -240,6 +246,16 @@ async def test_scan_connect_notify_read_disconnect(fake):
         await conn.disconnect()
         assert not conn.is_connected
         assert conn.disconnect_error is None
+
+
+async def test_connect_scans_for_an_unknown_address(fake):
+    async with Central(bluez.BlueZBackend()) as central:
+        with pytest.raises(DeviceNotFound):
+            await central.connect("not an address", timeout=1)
+        assert DEV not in fake.objects  # It didn't scan.
+        conn = await central.connect(ADDRESS, timeout=1)
+        assert conn.is_connected
+        assert conn.name == "TW_WANDBLUE"
 
 
 async def test_peripheral_disconnects(fake):

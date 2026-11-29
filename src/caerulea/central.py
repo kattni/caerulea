@@ -8,7 +8,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Iterable
 from typing import Generic, Self, TypeVar
 
-from .backends import Backend, BackendConnection, default_backend
+from .backends import Backend, BackendConnection, UnknownDevice, default_backend
 from .errors import BluetoothError, DeviceNotFound, NotConnected
 from .model import Advertisement, Characteristic, Descriptor, Properties, Service, _find
 from .uuids import UUIDLike, describe_uuid, normalize_uuid
@@ -195,27 +195,66 @@ class Central:
     ) -> Connection:
         """Connect to a peripheral and discover its services.
 
-        `target` is an `Advertisement` or its `identifier`. On Apple platforms
-        the peripheral must have been seen in a scan by this process first."""
+        `target` is an `Advertisement` or its `identifier`. BlueZ, Windows and
+        Apple platforms can only connect to a peripheral they have seen
+        advertising, so if the OS doesn't know it yet, this scans for it
+        first. The scan counts towards `timeout`, and can't start while
+        another scan is running."""
         await self.open()
         if isinstance(target, Advertisement):
             identifier, name = target.identifier, target.name
         else:
             identifier, name = target, None
         conn = Connection(self, identifier, name)
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
+
+        def remaining() -> float | None:
+            return None if deadline is None else max(0.0, deadline - loop.time())
+
+        async def attempt() -> BackendConnection:
+            try:
+                return await asyncio.wait_for(
+                    self.backend.connect(identifier, conn._events), remaining()
+                )
+            except TimeoutError:
+                raise TimeoutError(
+                    f"Connecting to {identifier} timed out after {timeout}s"
+                ) from None
+
         try:
-            backend_conn = await asyncio.wait_for(
-                self.backend.connect(identifier, conn._events), timeout
-            )
-        except TimeoutError:
-            raise TimeoutError(
-                f"Connecting to {identifier} timed out after {timeout}s"
-            ) from None
+            backend_conn = await attempt()
+        except UnknownDevice as exc:
+            adv = await self._scan_for(identifier, exc, remaining(), timeout)
+            conn.name = conn.name or adv.name
+            backend_conn = await attempt()
         conn._attach(backend_conn)
         if conn.is_connected:
             self._connections.add(conn)
         log.debug("Connected to %s", identifier)
         return conn
+
+    async def _scan_for(
+        self,
+        identifier: str,
+        unknown: UnknownDevice,
+        timeout: float | None,
+        connect_timeout: float | None,
+    ) -> Advertisement:
+        """Scan for a peripheral the OS doesn't know yet, so `connect()` can
+        try again."""
+        if self._scanner is not None:
+            raise DeviceNotFound(
+                f"{unknown}, and it can't be scanned for while another scan is running"
+            ) from None
+        log.debug("%s; scanning for it", unknown)
+        try:
+            return await self.find(identifier=identifier, timeout=timeout)
+        except DeviceNotFound:
+            raise DeviceNotFound(
+                f"{unknown}, and a scan didn't see it within the "
+                f"{connect_timeout}s connection timeout"
+            ) from None
 
     # Called by Scanner.
 
