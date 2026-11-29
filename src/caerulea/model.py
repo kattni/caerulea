@@ -25,7 +25,9 @@ class Properties(enum.IntFlag):
     EXTENDED_PROPERTIES = 0x80
 
     def describe(self) -> str:
-        return ", ".join(p.name.lower().replace("_", "-") for p in Properties if p in self)
+        return ", ".join(
+            p.name.lower().replace("_", "-") for p in Properties if p in self
+        )
 
 
 @dataclass(frozen=True)
@@ -84,7 +86,9 @@ class Characteristic:
     native: Any = field(default=None, repr=False)
 
     def descriptor(self, uuid: UUIDLike) -> Descriptor:
-        return _find(self.descriptors, uuid, "descriptor", f"on {describe_uuid(self.uuid)}")
+        return _find(
+            self.descriptors, uuid, "descriptor", f"on {describe_uuid(self.uuid)}"
+        )
 
 
 @dataclass(eq=False)
@@ -96,4 +100,9 @@ class Service:
     native: Any = field(default=None, repr=False)
 
     def characteristic(self, uuid: UUIDLike) -> Characteristic:
-        return _find(self.characteristics, uuid, "characteristic", f"in {describe_uuid(self.uuid)}")
+        return _find(
+            self.characteristics,
+            uuid,
+            "characteristic",
+            f"in {describe_uuid(self.uuid)}",
+        )

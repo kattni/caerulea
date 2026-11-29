@@ -68,8 +68,10 @@ PROPERTIES = "org.freedesktop.DBus.Properties"
 
 MATCH_RULES = [
     f"type='signal',sender='{BLUEZ}',interface='{OBJECT_MANAGER}',path='/'",
-    f"type='signal',sender='{BLUEZ}',interface='{PROPERTIES}',member='PropertiesChanged',"
-    "path_namespace='/org/bluez'",
+    (
+        f"type='signal',sender='{BLUEZ}',interface='{PROPERTIES}',"
+        "member='PropertiesChanged',path_namespace='/org/bluez'"
+    ),
     f"type='signal',sender='{BLUEZ}',interface='{DEVICE}',member='Disconnected'",
     f"type='signal',sender='{DBUS}',interface='{DBUS}',member='NameOwnerChanged',arg0='{BLUEZ}'",
 ]
@@ -90,7 +92,9 @@ FLAGS = {
 }
 
 #: Device1 properties that change when an advertising packet arrives.
-ADVERTISING = frozenset({"RSSI", "TxPower", "Name", "UUIDs", "ManufacturerData", "ServiceData"})
+ADVERTISING = frozenset(
+    {"RSSI", "TxPower", "Name", "UUIDs", "ManufacturerData", "ServiceData"}
+)
 
 
 def _att_status(text: str) -> int | None:
@@ -101,14 +105,19 @@ def _att_status(text: str) -> int | None:
     return {"Read not permitted": 0x02, "Write not permitted": 0x03}.get(text)
 
 
-def _translate(name: str, text: str, what: str, error: type[BluetoothError]) -> BluetoothError:
+def _translate(
+    name: str, text: str, what: str, error: type[BluetoothError]
+) -> BluetoothError:
     """Turn a D-Bus error reply into a caerulea exception."""
     if name == "org.freedesktop.DBus.Error.AccessDenied":
         return PermissionDenied(
             f"{what}: D-Bus refused access to BlueZ ({text}). On some distributions "
             "the user must be in the 'bluetooth' group."
         )
-    if name in ("org.freedesktop.DBus.Error.ServiceUnknown", "org.freedesktop.DBus.Error.NameHasNoOwner"):
+    if name in (
+        "org.freedesktop.DBus.Error.ServiceUnknown",
+        "org.freedesktop.DBus.Error.NameHasNoOwner",
+    ):
         return AdapterUnavailable(f"{what}: bluetoothd isn't running")
     if name == "org.bluez.Error.NotReady":
         return AdapterUnavailable(f"{what}: the Bluetooth adapter isn't ready ({text})")
@@ -136,8 +145,12 @@ def _advertisement(props: dict) -> Advertisement:
         name=props.get("Name"),
         rssi=props.get("RSSI"),
         service_uuids=tuple(normalize_uuid(u) for u in props.get("UUIDs", ())),
-        manufacturer_data={k: bytes(v) for k, v in props.get("ManufacturerData", {}).items()},
-        service_data={normalize_uuid(k): bytes(v) for k, v in props.get("ServiceData", {}).items()},
+        manufacturer_data={
+            k: bytes(v) for k, v in props.get("ManufacturerData", {}).items()
+        },
+        service_data={
+            normalize_uuid(k): bytes(v) for k, v in props.get("ServiceData", {}).items()
+        },
         tx_power=props.get("TxPower"),
         connectable=props.get("Connectable"),
     )
@@ -166,9 +179,13 @@ class BlueZBackend(Backend):
         try:
             bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
         except PermissionError as exc:
-            raise PermissionDenied(f"Couldn't connect to the D-Bus system bus: {exc}") from exc
+            raise PermissionDenied(
+                f"Couldn't connect to the D-Bus system bus: {exc}"
+            ) from exc
         except Exception as exc:
-            raise AdapterUnavailable(f"Couldn't connect to the D-Bus system bus: {exc}") from exc
+            raise AdapterUnavailable(
+                f"Couldn't connect to the D-Bus system bus: {exc}"
+            ) from exc
         self._bus = bus
         bus.add_message_handler(self._on_message)
         watch = asyncio.ensure_future(bus.wait_for_disconnect())
@@ -176,26 +193,43 @@ class BlueZBackend(Backend):
         try:
             for rule in MATCH_RULES:
                 await self._call(
-                    "/org/freedesktop/DBus", DBUS, "AddMatch", "s", [rule], destination=DBUS,
-                    what="Couldn't subscribe to BlueZ signals", error=AdapterUnavailable,
+                    "/org/freedesktop/DBus",
+                    DBUS,
+                    "AddMatch",
+                    "s",
+                    [rule],
+                    destination=DBUS,
+                    what="Couldn't subscribe to BlueZ signals",
+                    error=AdapterUnavailable,
                 )
-            objects = await self._managed_objects("Couldn't list Bluetooth adapters", AdapterUnavailable)
-            adapters = sorted(p for p, interfaces in objects.items() if ADAPTER in interfaces)
+            objects = await self._managed_objects(
+                "Couldn't list Bluetooth adapters", AdapterUnavailable
+            )
+            adapters = sorted(
+                p for p, interfaces in objects.items() if ADAPTER in interfaces
+            )
             if self.adapter is not None:
                 path = f"/org/bluez/{self.adapter}"
                 if path not in adapters:
                     found = ", ".join(p.rsplit("/", 1)[1] for p in adapters) or "none"
-                    raise AdapterUnavailable(f"There's no Bluetooth adapter {self.adapter} (found: {found})")
+                    raise AdapterUnavailable(
+                        f"There's no Bluetooth adapter {self.adapter} (found: {found})"
+                    )
             elif adapters:
                 path = adapters[0]
             else:
                 raise AdapterUnavailable("This computer has no Bluetooth adapter")
             self._adapter_path = path
             self._devices = {
-                p: interfaces[DEVICE] for p, interfaces in objects.items()
+                p: interfaces[DEVICE]
+                for p, interfaces in objects.items()
                 if DEVICE in interfaces and p.startswith(path + "/")
             }
-            self._unavailable = None if objects[path][ADAPTER].get("Powered") else "Bluetooth is turned off"
+            self._unavailable = (
+                None
+                if objects[path][ADAPTER].get("Powered")
+                else "Bluetooth is turned off"
+            )
             self._check_adapter()
         except BaseException:
             self._bus = None
@@ -210,7 +244,8 @@ class BlueZBackend(Backend):
             conn._lost(None)
         if self._bus is not None:
             bus, self._bus = self._bus, None
-            bus.disconnect()  # bluetoothd ends this client's discovery and notify sessions.
+            # bluetoothd ends this client's discovery and notify sessions.
+            bus.disconnect()
 
     def _check_adapter(self) -> None:
         if self._unavailable is not None:
@@ -225,8 +260,16 @@ class BlueZBackend(Backend):
     # D-Bus calls.
 
     async def _call(
-        self, path: str, interface: str, member: str, signature: str = "", body: Sequence = (), *,
-        what: str, error: type[BluetoothError] = BluetoothError, allow: Collection[str] = (),
+        self,
+        path: str,
+        interface: str,
+        member: str,
+        signature: str = "",
+        body: Sequence = (),
+        *,
+        what: str,
+        error: type[BluetoothError] = BluetoothError,
+        allow: Collection[str] = (),
         destination: str = BLUEZ,
     ) -> list:
         """Call a method and return the reply's body. Error replies raise
@@ -236,8 +279,12 @@ class BlueZBackend(Backend):
         if bus is None:
             raise error(f"{what}: the BlueZ backend is closed")
         msg = Message(
-            destination=destination, path=path, interface=interface, member=member,
-            signature=signature, body=list(body),
+            destination=destination,
+            path=path,
+            interface=interface,
+            member=member,
+            signature=signature,
+            body=list(body),
         )
         try:
             reply = await bus.call(msg)
@@ -248,12 +295,20 @@ class BlueZBackend(Backend):
         if reply.message_type == MessageType.ERROR:
             if reply.error_name in allow:
                 return []
-            text = reply.body[0] if reply.body and isinstance(reply.body[0], str) else reply.error_name
+            text = (
+                reply.body[0]
+                if reply.body and isinstance(reply.body[0], str)
+                else reply.error_name
+            )
             raise _translate(reply.error_name, text, what, error)
         return reply.body
 
-    async def _managed_objects(self, what: str, error: type[BluetoothError]) -> dict[str, dict[str, dict]]:
-        body = await self._call("/", OBJECT_MANAGER, "GetManagedObjects", what=what, error=error)
+    async def _managed_objects(
+        self, what: str, error: type[BluetoothError]
+    ) -> dict[str, dict[str, dict]]:
+        body = await self._call(
+            "/", OBJECT_MANAGER, "GetManagedObjects", what=what, error=error
+        )
         return unpack_variants(body[0])
 
     # Signals, which dbus-fast delivers on the loop thread.
@@ -261,12 +316,14 @@ class BlueZBackend(Backend):
     def _on_message(self, msg: Message) -> None:
         # Return None so dbus-fast still passes replies to their callers.
         if msg.message_type != MessageType.SIGNAL:
-            return None
+            return
         try:
             self._on_signal(msg)
         except Exception:
-            log.exception("Error handling %s.%s on %s", msg.interface, msg.member, msg.path)
-        return None
+            log.exception(
+                "Error handling %s.%s on %s", msg.interface, msg.member, msg.path
+            )
+        return
 
     def _on_signal(self, msg: Message) -> None:
         interface, member, path = msg.interface, msg.member, msg.path
@@ -279,7 +336,11 @@ class BlueZBackend(Backend):
                     conn._characteristic_changed(path, changed)
             elif target == DEVICE:
                 self._device_changed(path, changed, invalidated)
-            elif target == ADAPTER and path == self._adapter_path and "Powered" in changed:
+            elif (
+                target == ADAPTER
+                and path == self._adapter_path
+                and "Powered" in changed
+            ):
                 if changed["Powered"]:
                     self._unavailable = None
                 else:
@@ -290,7 +351,11 @@ class BlueZBackend(Backend):
             if DEVICE in interfaces:
                 self._device_changed(path, interfaces[DEVICE])
             elif ADAPTER in interfaces and path == self._adapter_path:
-                self._unavailable = None if interfaces[ADAPTER].get("Powered") else "Bluetooth is turned off"
+                self._unavailable = (
+                    None
+                    if interfaces[ADAPTER].get("Powered")
+                    else "Bluetooth is turned off"
+                )
         elif interface == OBJECT_MANAGER and member == "InterfacesRemoved":
             path, interfaces = msg.body
             if ADAPTER in interfaces and path == self._adapter_path:
@@ -298,7 +363,11 @@ class BlueZBackend(Backend):
             elif DEVICE in interfaces:
                 self._devices.pop(path, None)
                 if (conn := self._connections.get(path)) is not None:
-                    conn._lost(ConnectionFailed(f"{conn.address} disconnected: BlueZ removed the device"))
+                    conn._lost(
+                        ConnectionFailed(
+                            f"{conn.address} disconnected: BlueZ removed the device"
+                        )
+                    )
         elif interface == DEVICE and member == "Disconnected":
             # Sent just before Connected becomes false, with the reason.
             if (conn := self._connections.get(path)) is not None:
@@ -309,7 +378,9 @@ class BlueZBackend(Backend):
                 self._devices.clear()
                 self._adapter_lost("bluetoothd stopped")
 
-    def _device_changed(self, path: str, changed: dict, invalidated: Collection[str] = ()) -> None:
+    def _device_changed(
+        self, path: str, changed: dict, invalidated: Collection[str] = ()
+    ) -> None:
         prefix = self._adapter_path
         if prefix is None or not path.startswith(prefix + "/"):
             return
@@ -321,10 +392,17 @@ class BlueZBackend(Backend):
             conn._device_changed(changed)
         # BlueZ drops RSSI when a scan ends, so a device without one hasn't
         # been heard in this scan.
-        if self._scanning and "RSSI" in props and "Address" in props and not ADVERTISING.isdisjoint(changed):
+        if (
+            self._scanning
+            and "RSSI" in props
+            and "Address" in props
+            and not ADVERTISING.isdisjoint(changed)
+        ):
             adv = _advertisement(props)
             # Other clients' filters widen what BlueZ reports, so filter here too.
-            if not self._scan_uuids or not self._scan_uuids.isdisjoint((*adv.service_uuids, *adv.service_data)):
+            if not self._scan_uuids or not self._scan_uuids.isdisjoint(
+                (*adv.service_uuids, *adv.service_data)
+            ):
                 self.emit_advertisement(adv)
 
     def _adapter_lost(self, reason: str) -> None:
@@ -353,13 +431,24 @@ class BlueZBackend(Backend):
         if service_uuids:
             scan_filter["UUIDs"] = Variant("as", [str(u) for u in service_uuids])
         await self._call(
-            self._adapter_path, ADAPTER, "SetDiscoveryFilter", "a{sv}", [scan_filter],
+            self._adapter_path,
+            ADAPTER,
+            "SetDiscoveryFilter",
+            "a{sv}",
+            [scan_filter],
             what="Couldn't set the scan filter",
         )
         self._scan_uuids = set(service_uuids)
-        self._scanning = True  # Before starting, so nothing found straight away is missed.
+        self._scanning = (
+            True  # Before starting, so nothing found straight away is missed.
+        )
         try:
-            await self._call(self._adapter_path, ADAPTER, "StartDiscovery", what="Couldn't start scanning")
+            await self._call(
+                self._adapter_path,
+                ADAPTER,
+                "StartDiscovery",
+                what="Couldn't start scanning",
+            )
         except BaseException:
             self._scanning = False
             raise
@@ -369,13 +458,20 @@ class BlueZBackend(Backend):
             return
         self._scanning = False
         try:
-            await self._call(self._adapter_path, ADAPTER, "StopDiscovery", what="Couldn't stop scanning")
+            await self._call(
+                self._adapter_path,
+                ADAPTER,
+                "StopDiscovery",
+                what="Couldn't stop scanning",
+            )
         except BluetoothError as exc:  # The adapter may have gone away meanwhile.
             log.debug("%s", exc)
 
     # Connecting.
 
-    async def connect(self, identifier: str, events: ConnectionEvents) -> BackendConnection:
+    async def connect(
+        self, identifier: str, events: ConnectionEvents
+    ) -> BackendConnection:
         self._check_adapter()
         address = identifier.upper()
         if not ADDRESS.match(address):
@@ -401,7 +497,10 @@ class BlueZBackend(Backend):
     async def _abandon(self, conn: _Connection) -> None:
         try:
             await self._call(
-                conn.path, DEVICE, "Disconnect", what=f"Couldn't abandon the connection to {conn.address}",
+                conn.path,
+                DEVICE,
+                "Disconnect",
+                what=f"Couldn't abandon the connection to {conn.address}",
                 allow=NOT_CONNECTED,
             )
         except BluetoothError as exc:
@@ -419,7 +518,9 @@ class _ReadHold:
 
 
 class _Connection(BackendConnection):
-    def __init__(self, backend: BlueZBackend, path: str, address: str, events: ConnectionEvents):
+    def __init__(
+        self, backend: BlueZBackend, path: str, address: str, events: ConnectionEvents
+    ):
         self.backend = backend
         self.path = path
         self.address = address
@@ -442,12 +543,18 @@ class _Connection(BackendConnection):
         b = self.backend
         # For LE, BlueZ replies once the link is up, before discovering services.
         await b._call(
-            self.path, DEVICE, "Connect", what=f"Couldn't connect to {self.address}", error=ConnectionFailed,
+            self.path,
+            DEVICE,
+            "Connect",
+            what=f"Couldn't connect to {self.address}",
+            error=ConnectionFailed,
             allow={"org.bluez.Error.AlreadyConnected"},
         )
         what = f"Couldn't discover services on {self.address}"
         objects = await b._managed_objects(what, ConnectionFailed)
-        resolved = bool(objects.get(self.path, {}).get(DEVICE, {}).get("ServicesResolved"))
+        resolved = bool(
+            objects.get(self.path, {}).get(DEVICE, {}).get("ServicesResolved")
+        )
         if resolved and not self._ready.done():
             self._ready.set_result(None)
         await self._ready
@@ -455,13 +562,16 @@ class _Connection(BackendConnection):
             objects = await b._managed_objects(what, ConnectionFailed)
         self._build(objects)
         if self._closed:
-            raise ConnectionFailed(f"{self.address} disconnected during service discovery")
+            raise ConnectionFailed(
+                f"{self.address} disconnected during service discovery"
+            )
         self._opened = True
 
     def _build(self, objects: dict[str, dict[str, dict]]) -> None:
         def mine(interface: str) -> list[tuple[str, dict]]:
             found = [
-                (path, interfaces[interface]) for path, interfaces in objects.items()
+                (path, interfaces[interface])
+                for path, interfaces in objects.items()
                 if interface in interfaces and path.startswith(self.path + "/")
             ]
             return sorted(found, key=lambda item: _handle(*item))
@@ -469,7 +579,10 @@ class _Connection(BackendConnection):
         services: dict[str, Service] = {}
         for path, props in mine(GATT_SERVICE):
             services[path] = Service(
-                normalize_uuid(props["UUID"]), _handle(path, props), bool(props.get("Primary", True)), native=path
+                normalize_uuid(props["UUID"]),
+                _handle(path, props),
+                bool(props.get("Primary", True)),
+                native=path,
             )
         characteristics: dict[str, Characteristic] = {}
         for path, props in mine(GATT_CHARACTERISTIC):
@@ -477,7 +590,10 @@ class _Connection(BackendConnection):
             if svc is None:
                 continue
             ch = Characteristic(
-                normalize_uuid(props["UUID"]), _handle(path, props), _properties(props.get("Flags", ())), svc,
+                normalize_uuid(props["UUID"]),
+                _handle(path, props),
+                _properties(props.get("Flags", ())),
+                svc,
                 native=path,
             )
             svc.characteristics.append(ch)
@@ -485,9 +601,18 @@ class _Connection(BackendConnection):
             if "MTU" in props:
                 self.mtu = props["MTU"]
         for path, props in mine(GATT_DESCRIPTOR):
-            ch = characteristics.get(props.get("Characteristic", path.rpartition("/")[0]))
+            ch = characteristics.get(
+                props.get("Characteristic", path.rpartition("/")[0])
+            )
             if ch is not None:
-                ch.descriptors.append(Descriptor(normalize_uuid(props["UUID"]), _handle(path, props), ch, native=path))
+                ch.descriptors.append(
+                    Descriptor(
+                        normalize_uuid(props["UUID"]),
+                        _handle(path, props),
+                        ch,
+                        native=path,
+                    )
+                )
         self.services = list(services.values())
         self._characteristics = characteristics
 
@@ -523,8 +648,11 @@ class _Connection(BackendConnection):
         if self.backend._connections.get(self.path) is self:
             del self.backend._connections[self.path]
         if not self._ready.done():
-            self._ready.set_exception(reason or ConnectionFailed(f"{self.address} disconnected"))
-            self._ready.exception()  # Retrieved by open(); stop asyncio warning if it isn't.
+            self._ready.set_exception(
+                reason or ConnectionFailed(f"{self.address} disconnected")
+            )
+            # Retrieved by open(); stop asyncio warning if it isn't.
+            self._ready.exception()
         if self._opened:
             self._events.disconnected(reason)
 
@@ -539,9 +667,17 @@ class _Connection(BackendConnection):
         path = characteristic.native
         hold = self._holds.setdefault(path, _ReadHold())
         hold.reads += 1
-        call = asyncio.ensure_future(self.backend._call(
-            path, GATT_CHARACTERISTIC, "ReadValue", "a{sv}", [{}], what="Read failed", error=GattError,
-        ))
+        call = asyncio.ensure_future(
+            self.backend._call(
+                path,
+                GATT_CHARACTERISTIC,
+                "ReadValue",
+                "a{sv}",
+                [{}],
+                what="Read failed",
+                error=GattError,
+            )
+        )
         # The hold lasts until BlueZ replies, even if this read is cancelled,
         # since BlueZ still sends the read's Value change.
         call.add_done_callback(functools.partial(self._read_done, path, hold))
@@ -564,28 +700,48 @@ class _Connection(BackendConnection):
             for value in hold.values:
                 self._events.notification(ch, value)
 
-    async def write(self, characteristic: Characteristic, data: bytes, with_response: bool) -> None:
+    async def write(
+        self, characteristic: Characteristic, data: bytes, with_response: bool
+    ) -> None:
         self._check_open()
         options = {"type": Variant("s", "request" if with_response else "command")}
         await self.backend._call(
-            characteristic.native, GATT_CHARACTERISTIC, "WriteValue", "aya{sv}", [data, options],
-            what="Write failed", error=GattError,
+            characteristic.native,
+            GATT_CHARACTERISTIC,
+            "WriteValue",
+            "aya{sv}",
+            [data, options],
+            what="Write failed",
+            error=GattError,
         )
 
     async def read_descriptor(self, descriptor: Descriptor) -> bytes:
         self._check_open()
         body = await self.backend._call(
-            descriptor.native, GATT_DESCRIPTOR, "ReadValue", "a{sv}", [{}], what="Descriptor read failed",
+            descriptor.native,
+            GATT_DESCRIPTOR,
+            "ReadValue",
+            "a{sv}",
+            [{}],
+            what="Descriptor read failed",
             error=GattError,
         )
         return bytes(body[0])
 
     async def write_descriptor(self, descriptor: Descriptor, data: bytes) -> None:
         if descriptor.uuid == CCCD:
-            raise BluetoothError(f"BlueZ won't write {describe_uuid(CCCD)} directly; use Connection.subscribe()")
+            raise BluetoothError(
+                f"BlueZ won't write {describe_uuid(CCCD)} directly; "
+                "use Connection.subscribe()"
+            )
         self._check_open()
         await self.backend._call(
-            descriptor.native, GATT_DESCRIPTOR, "WriteValue", "aya{sv}", [data, {}], what="Descriptor write failed",
+            descriptor.native,
+            GATT_DESCRIPTOR,
+            "WriteValue",
+            "aya{sv}",
+            [data, {}],
+            what="Descriptor write failed",
             error=GattError,
         )
 
@@ -593,8 +749,11 @@ class _Connection(BackendConnection):
         self._check_open()
         # BlueZ writes the CCCD, choosing indications if notifications aren't supported.
         await self.backend._call(
-            characteristic.native, GATT_CHARACTERISTIC, "StartNotify" if enabled else "StopNotify",
-            what="Subscribing failed" if enabled else "Unsubscribing failed", error=GattError,
+            characteristic.native,
+            GATT_CHARACTERISTIC,
+            "StartNotify" if enabled else "StopNotify",
+            what="Subscribing failed" if enabled else "Unsubscribing failed",
+            error=GattError,
         )
 
     async def disconnect(self) -> None:
@@ -607,7 +766,10 @@ class _Connection(BackendConnection):
         # BlueZ replies once the link is down, possibly before Connected changes.
         try:
             await self.backend._call(
-                self.path, DEVICE, "Disconnect", what=f"Couldn't disconnect from {self.address}",
+                self.path,
+                DEVICE,
+                "Disconnect",
+                what=f"Couldn't disconnect from {self.address}",
                 allow=NOT_CONNECTED,
             )
         except BluetoothError as exc:

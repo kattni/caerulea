@@ -54,13 +54,19 @@ from collections.abc import Callable, Sequence
 from typing import Any
 from uuid import UUID
 
-from winrt.windows.devices.bluetooth import BluetoothAdapter, BluetoothCacheMode, BluetoothLEDevice
+from winrt.windows.devices.bluetooth import (
+    BluetoothAdapter,
+    BluetoothCacheMode,
+    BluetoothLEDevice,
+)
 from winrt.windows.devices.bluetooth.advertisement import (
     BluetoothLEAdvertisementWatcher,
     BluetoothLEScanningMode,
 )
 from winrt.windows.devices.bluetooth.genericattributeprofile import (
     GattClientCharacteristicConfigurationDescriptorValue as CCCDValue,
+)
+from winrt.windows.devices.bluetooth.genericattributeprofile import (
     GattCommunicationStatus,
     GattSession,
     GattSessionStatus,
@@ -111,7 +117,8 @@ _ADDRESS = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$", re.IGNORECASE)
 
 
 def _bytes(buffer) -> bytes:
-    """Copy an IBuffer (or None) into bytes. pywinrt's IBuffer supports the buffer protocol."""
+    """Copy an IBuffer (or None) into bytes. pywinrt's IBuffer supports the
+    buffer protocol."""
     return b"" if buffer is None else bytes(buffer)
 
 
@@ -146,7 +153,9 @@ def _guarded(handler):
     def wrapper(*args):
         try:
             handler(*args)
-        except OSError as exc:  # Usually the object closed while the event was on its way.
+        except (
+            OSError
+        ) as exc:  # Usually the object closed while the event was on its way.
             log.debug("Ignoring %s in %s", exc, handler.__name__)
         except Exception:
             log.exception("Error in %s", handler.__name__)
@@ -158,8 +167,12 @@ def _quietly(function: Callable, *args) -> None:
     """Call a WinRT teardown method, which raises if the object is already closed."""
     try:
         function(*args)
-    except Exception as exc:
-        log.debug("Ignoring %s failure while releasing: %s", getattr(function, "__name__", function), exc)
+    except Exception as exc:  # noqa: BLE001
+        log.debug(
+            "Ignoring %s failure while releasing: %s",
+            getattr(function, "__name__", function),
+            exc,
+        )
 
 
 async def _resolve(operation):
@@ -192,7 +205,11 @@ def _failure(result, what: str, connecting: bool = False) -> BluetoothError | No
         return None
     if status == GattCommunicationStatus.ACCESS_DENIED:
         return PermissionDenied(f"{what}: Windows denied access to the peripheral")
-    code = result.protocol_error if status == GattCommunicationStatus.PROTOCOL_ERROR else None
+    code = (
+        result.protocol_error
+        if status == GattCommunicationStatus.PROTOCOL_ERROR
+        else None
+    )
     if status == GattCommunicationStatus.UNREACHABLE:
         message = f"{what} failed: the peripheral is unreachable"
     elif code is not None:
@@ -211,7 +228,8 @@ def _check(result, what: str, connecting: bool = False):
 
 
 def _packet(args) -> tuple[bool, Advertisement]:
-    """Decode a `BluetoothLEAdvertisementReceivedEventArgs`, on the thread it arrived on."""
+    """Decode a `BluetoothLEAdvertisementReceivedEventArgs`, on the thread it
+    arrived on."""
     adv = args.advertisement
     kind = int(args.advertisement_type)
     service_data: dict[UUID, bytes] = {}
@@ -249,7 +267,9 @@ def _merge(packet: Advertisement, other: Advertisement | None) -> Advertisement:
         manufacturer_data={**other.manufacturer_data, **packet.manufacturer_data},
         service_data={**other.service_data, **packet.service_data},
         tx_power=packet.tx_power if packet.tx_power is not None else other.tx_power,
-        connectable=packet.connectable if packet.connectable is not None else other.connectable,
+        connectable=packet.connectable
+        if packet.connectable is not None
+        else other.connectable,
     )
 
 
@@ -262,27 +282,35 @@ class WinRTBackend(Backend):
         self._watcher = None
         self._watcher_tokens: list[tuple[Callable, object]] = []
         self._wanted: frozenset[UUID] = frozenset()
-        #: The latest [advertising packet, scan response] from each address in this scan.
+        #: The latest [advertising packet, scan response] from each address in this
+        #: scan.
         self._seen: dict[str, list[Advertisement | None]] = {}
         self._connections: set[_Connection] = set()
 
     async def open(self) -> None:
-        # Desktop apps need no permission to use Bluetooth. (`Radio.RequestAccessAsync()`
-        # is only about turning the radio on and off, so it isn't asked.)
+        # Desktop apps need no permission to use Bluetooth.
+        # (`Radio.RequestAccessAsync()` is only about turning the radio on and off,
+        # so it isn't asked.)
         try:
-            adapter = await asyncio.wait_for(_await(BluetoothAdapter.get_default_async), OPEN_TIMEOUT)
+            adapter = await asyncio.wait_for(
+                _await(BluetoothAdapter.get_default_async), OPEN_TIMEOUT
+            )
         except OSError as exc:
-            raise AdapterUnavailable(f"Windows couldn't find the Bluetooth adapter: {exc}") from exc
+            raise AdapterUnavailable(
+                f"Windows couldn't find the Bluetooth adapter: {exc}"
+            ) from exc
         except TimeoutError:
             raise AdapterUnavailable(
-                f"Windows didn't report a Bluetooth adapter within {OPEN_TIMEOUT}s. If this thread is "
-                "a COM single-threaded apartment (STA), it must pump Windows messages for WinRT "
-                "to work."
+                f"Windows didn't report a Bluetooth adapter within {OPEN_TIMEOUT}s. "
+                "If this thread is a COM single-threaded apartment (STA), it must "
+                "pump Windows messages for WinRT to work."
             ) from None
         if adapter is None:
             raise AdapterUnavailable("This computer has no Bluetooth adapter")
         if not adapter.is_low_energy_supported:
-            raise AdapterUnavailable("This computer's Bluetooth adapter doesn't support Bluetooth Low Energy")
+            raise AdapterUnavailable(
+                "This computer's Bluetooth adapter doesn't support Bluetooth Low Energy"
+            )
         self._radio = await _await(adapter.get_radio_async)
         self._check_radio()
 
@@ -301,10 +329,18 @@ class WinRTBackend(Backend):
     async def start_scan(self, service_uuids: Sequence[UUID]) -> None:
         self._check_radio()
         watcher = BluetoothLEAdvertisementWatcher()
-        watcher.scanning_mode = BluetoothLEScanningMode.ACTIVE  # Ask for scan responses.
+        watcher.scanning_mode = (
+            BluetoothLEScanningMode.ACTIVE
+        )  # Ask for scan responses.
         self._watcher_tokens = [
-            (watcher.remove_received, watcher.add_received(functools.partial(self._on_received, watcher))),
-            (watcher.remove_stopped, watcher.add_stopped(functools.partial(self._on_stopped, watcher))),
+            (
+                watcher.remove_received,
+                watcher.add_received(functools.partial(self._on_received, watcher)),
+            ),
+            (
+                watcher.remove_stopped,
+                watcher.add_stopped(functools.partial(self._on_stopped, watcher)),
+            ),
         ]
         self._wanted = frozenset(service_uuids)
         self._seen.clear()
@@ -353,13 +389,16 @@ class WinRTBackend(Backend):
             return  # stop_scan() stopped it, or it's from an earlier scan.
         log.debug("The advertisement watcher stopped (BluetoothError %d)", error)
         error_class, reason = _SCAN_STOPPED.get(
-            error, (BluetoothError, f"Windows stopped the scan (BluetoothError {error})")
+            error,
+            (BluetoothError, f"Windows stopped the scan (BluetoothError {error})"),
         )
         self.emit_scan_error(error_class(f"Scanning stopped: {reason}"))
 
     # Connecting.
 
-    async def connect(self, identifier: str, events: ConnectionEvents) -> BackendConnection:
+    async def connect(
+        self, identifier: str, events: ConnectionEvents
+    ) -> BackendConnection:
         self._check_radio()
         conn = _Connection(self, _parse_address(identifier), identifier.upper(), events)
         self._connections.add(conn)
@@ -372,7 +411,13 @@ class WinRTBackend(Backend):
 
 
 class _Connection(BackendConnection):
-    def __init__(self, backend: WinRTBackend, address: int, identifier: str, events: ConnectionEvents):
+    def __init__(
+        self,
+        backend: WinRTBackend,
+        address: int,
+        identifier: str,
+        events: ConnectionEvents,
+    ):
         self.backend = backend
         self.address = address
         self.identifier = identifier
@@ -380,12 +425,14 @@ class _Connection(BackendConnection):
         self._device = None
         self._session = None
         self._native_services: list = []
-        #: (object, event name, token) for each WinRT event handler, to remove on release.
+        #: (object, event name, token) for each WinRT event handler, to remove on
+        #: release.
         self._tokens: list[tuple[Any, str, object]] = []
         self._active: asyncio.Future | None = None
         self._closing = False
         self._closed = False
-        # Until open() returns, failures surface as its exception, not as a disconnection.
+        # Until open() returns, failures surface as its exception, not as a
+        # disconnection.
         self._opened = False
         self.services = []
         self.mtu = 23
@@ -402,27 +449,42 @@ class _Connection(BackendConnection):
     async def open(self) -> None:
         self._active = self.backend.loop.create_future()
         try:
-            device = await self._call(lambda: BluetoothLEDevice.from_bluetooth_address_async(self.address))
+            device = await self._call(
+                lambda: BluetoothLEDevice.from_bluetooth_address_async(self.address)
+            )
             if device is None:
-                raise DeviceNotFound(f"Windows doesn't know {self.identifier}; scan for it first")
+                raise DeviceNotFound(
+                    f"Windows doesn't know {self.identifier}; scan for it first"
+                )
             self._device = device
-            session = await self._call(lambda: GattSession.from_device_id_async(device.bluetooth_device_id))
+            session = await self._call(
+                lambda: GattSession.from_device_id_async(device.bluetooth_device_id)
+            )
             if session is None or not session.can_maintain_connection:
-                raise ConnectionFailed(f"Windows can't keep a connection to {self.identifier}")
+                raise ConnectionFailed(
+                    f"Windows can't keep a connection to {self.identifier}"
+                )
             self._session = session
-            self._watch(session, "session_status_changed", self._on_session_status_changed)
+            self._watch(
+                session, "session_status_changed", self._on_session_status_changed
+            )
             self._watch(session, "max_pdu_size_changed", self._on_max_pdu_size_changed)
             session.maintain_connection = True
             await self._discover()
             # No event comes if the session was already active, say because
             # the peripheral is paired and connected.
-            if session.session_status == GattSessionStatus.ACTIVE and not self._active.done():
+            if (
+                session.session_status == GattSessionStatus.ACTIVE
+                and not self._active.done()
+            ):
                 self._active.set_result(None)
             await self._active
             self.mtu = int(session.max_pdu_size)
         except (NotConnected, GattError, OSError) as exc:
             self._lost(None)
-            raise ConnectionFailed(f"Couldn't connect to {self.identifier}: {exc}") from exc
+            raise ConnectionFailed(
+                f"Couldn't connect to {self.identifier}: {exc}"
+            ) from exc
         except BaseException:
             self._lost(None)
             raise
@@ -431,7 +493,9 @@ class _Connection(BackendConnection):
     async def _discover(self) -> None:
         mode = BluetoothCacheMode.UNCACHED
         while True:  # The first request is what makes Windows connect.
-            result = await self._call(lambda: self._device.get_gatt_services_async(mode))
+            result = await self._call(
+                lambda: self._device.get_gatt_services_async(mode)
+            )
             if result.status != GattCommunicationStatus.UNREACHABLE:
                 break
             log.debug("%s is unreachable; retrying service discovery", self.identifier)
@@ -443,13 +507,19 @@ class _Connection(BackendConnection):
         for s in self._native_services:
             svc = Service(_uuid(s.uuid), s.attribute_handle, True, native=s)
             what = f"Discovering characteristics of {describe_uuid(svc.uuid)}"
-            for c in await self._children(lambda: s.get_characteristics_async(mode), "characteristics", what):
+            for c in await self._children(
+                lambda s=s: s.get_characteristics_async(mode), "characteristics", what
+            ):
                 props = Properties(int(c.characteristic_properties) & 0xFF)
-                ch = Characteristic(_uuid(c.uuid), c.attribute_handle, props, svc, native=c)
+                ch = Characteristic(
+                    _uuid(c.uuid), c.attribute_handle, props, svc, native=c
+                )
                 what = f"Discovering descriptors of {describe_uuid(ch.uuid)}"
                 ch.descriptors = [
                     Descriptor(_uuid(d.uuid), d.attribute_handle, ch, native=d)
-                    for d in await self._children(lambda: c.get_descriptors_async(mode), "descriptors", what)
+                    for d in await self._children(
+                        lambda c=c: c.get_descriptors_async(mode), "descriptors", what
+                    )
                 ]
                 svc.characteristics.append(ch)
             services.append(svc)
@@ -481,7 +551,9 @@ class _Connection(BackendConnection):
 
     @_guarded
     def _on_session_status_changed(self, sender, args) -> None:
-        self.backend.post(self._session_status_changed, int(args.status), int(args.error))
+        self.backend.post(
+            self._session_status_changed, int(args.status), int(args.error)
+        )
 
     @_guarded
     def _on_max_pdu_size_changed(self, sender, args) -> None:
@@ -490,20 +562,31 @@ class _Connection(BackendConnection):
     def _on_value_changed(self, characteristic: Characteristic) -> Callable:
         @_guarded
         def handler(sender, args) -> None:
-            self.backend.post(self._notified, characteristic, _bytes(args.characteristic_value))
+            self.backend.post(
+                self._notified, characteristic, _bytes(args.characteristic_value)
+            )
 
         return handler
 
     # WinRT events, on the loop.
 
     def _session_status_changed(self, status: int, error: int) -> None:
-        log.debug("%s: GattSessionStatus %d (BluetoothError %d)", self.identifier, status, error)
+        log.debug(
+            "%s: GattSessionStatus %d (BluetoothError %d)",
+            self.identifier,
+            status,
+            error,
+        )
         if status == GattSessionStatus.ACTIVE:
             if self._active is not None and not self._active.done():
                 self._active.set_result(None)
         elif status == GattSessionStatus.CLOSED:
             detail = f" (BluetoothError {error})" if error else ""
-            self._lost(None if self._closing else ConnectionFailed(f"{self.identifier} disconnected{detail}"))
+            self._lost(
+                None
+                if self._closing
+                else ConnectionFailed(f"{self.identifier} disconnected{detail}")
+            )
 
     def _max_pdu_size_changed(self, size: int) -> None:
         log.debug("%s: MTU is now %d", self.identifier, size)
@@ -521,8 +604,11 @@ class _Connection(BackendConnection):
             return
         self._closed = True
         if self._active is not None and not self._active.done():
-            self._active.set_exception(reason or ConnectionFailed(f"{self.identifier} disconnected"))
-            self._active.exception()  # Retrieved by open(); stop asyncio warning if it isn't.
+            self._active.set_exception(
+                reason or ConnectionFailed(f"{self.identifier} disconnected")
+            )
+            # Retrieved by open(); stop asyncio warning if it isn't.
+            self._active.exception()
         # Drop every WinRT object, so Windows ends the link unless another app holds it.
         self._unwatch()
         for service in self._native_services:
@@ -540,19 +626,35 @@ class _Connection(BackendConnection):
 
     async def read(self, characteristic: Characteristic) -> bytes:
         c = characteristic.native
-        result = await self._call(lambda: c.read_value_async(BluetoothCacheMode.UNCACHED))
-        return _bytes(_check(result, f"Reading {describe_uuid(characteristic.uuid)}").value)
+        result = await self._call(
+            lambda: c.read_value_async(BluetoothCacheMode.UNCACHED)
+        )
+        return _bytes(
+            _check(result, f"Reading {describe_uuid(characteristic.uuid)}").value
+        )
 
-    async def write(self, characteristic: Characteristic, data: bytes, with_response: bool) -> None:
+    async def write(
+        self, characteristic: Characteristic, data: bytes, with_response: bool
+    ) -> None:
         c = characteristic.native
-        option = GattWriteOption.WRITE_WITH_RESPONSE if with_response else GattWriteOption.WRITE_WITHOUT_RESPONSE
-        result = await self._call(lambda: c.write_value_with_result_async(_buffer(data), option))
+        option = (
+            GattWriteOption.WRITE_WITH_RESPONSE
+            if with_response
+            else GattWriteOption.WRITE_WITHOUT_RESPONSE
+        )
+        result = await self._call(
+            lambda: c.write_value_with_result_async(_buffer(data), option)
+        )
         _check(result, f"Writing {describe_uuid(characteristic.uuid)}")
 
     async def read_descriptor(self, descriptor: Descriptor) -> bytes:
         d = descriptor.native
-        result = await self._call(lambda: d.read_value_async(BluetoothCacheMode.UNCACHED))
-        return _bytes(_check(result, f"Reading descriptor {describe_uuid(descriptor.uuid)}").value)
+        result = await self._call(
+            lambda: d.read_value_async(BluetoothCacheMode.UNCACHED)
+        )
+        return _bytes(
+            _check(result, f"Reading descriptor {describe_uuid(descriptor.uuid)}").value
+        )
 
     async def write_descriptor(self, descriptor: Descriptor, data: bytes) -> None:
         if descriptor.uuid == CCCD:
@@ -561,7 +663,9 @@ class _Connection(BackendConnection):
                 "registers for Windows' notification events"
             )
         d = descriptor.native
-        result = await self._call(lambda: d.write_value_with_result_async(_buffer(data)))
+        result = await self._call(
+            lambda: d.write_value_with_result_async(_buffer(data))
+        )
         _check(result, f"Writing descriptor {describe_uuid(descriptor.uuid)}")
 
     async def set_notify(self, characteristic: Characteristic, enabled: bool) -> None:
@@ -575,12 +679,20 @@ class _Connection(BackendConnection):
         if enabled:  # Before writing the CCCD, so nothing sent straight away is lost.
             self._unwatch(c)
             self._watch(c, "value_changed", self._on_value_changed(characteristic))
-        what = f"{'Subscribing to' if enabled else 'Unsubscribing from'} {describe_uuid(characteristic.uuid)}"
+        action = "Subscribing to" if enabled else "Unsubscribing from"
+        what = f"{action} {describe_uuid(characteristic.uuid)}"
         succeeded = False
         try:
-            _check(await self._call(
-                lambda: c.write_client_characteristic_configuration_descriptor_with_result_async(value)
-            ), what)
+            _check(
+                await self._call(
+                    lambda: (
+                        c.write_client_characteristic_configuration_descriptor_with_result_async(
+                            value
+                        )
+                    )
+                ),
+                what,
+            )
             succeeded = True
         finally:
             # Stop listening once notifications are off (even if the CCCD write

@@ -12,11 +12,11 @@ import pytest
 
 pytest.importorskip("dbus_fast")
 
-from dbus_fast import Message, Variant  # noqa: E402
-from dbus_fast._private.unmarshaller import Unmarshaller  # noqa: E402
+from dbus_fast import Message, Variant
+from dbus_fast._private.unmarshaller import Unmarshaller
 
-from caerulea import Central, ConnectionFailed, Properties, normalize_uuid  # noqa: E402
-from caerulea.backends import bluez  # noqa: E402
+from caerulea import Central, ConnectionFailed, Properties, normalize_uuid
+from caerulea.backends import bluez
 
 ADDRESS = "AA:BB:CC:DD:EE:FF"
 DEV = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"
@@ -31,7 +31,9 @@ TX_UUID = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
 
 def wire(msg: Message) -> Message:
     """`msg` as dbus-fast would hand it over after it crossed the bus."""
-    return Unmarshaller(io.BytesIO(bytes(msg._marshall(False))), negotiate_unix_fd=False).unmarshall()
+    return Unmarshaller(
+        io.BytesIO(bytes(msg._marshall(False))), negotiate_unix_fd=False
+    ).unmarshall()
 
 
 class FakeBlueZ:
@@ -52,22 +54,34 @@ class FakeBlueZ:
         }
 
         def char(uuid, handle, flags):
-            return {bluez.GATT_CHARACTERISTIC: {
-                "UUID": Variant("s", uuid), "Service": Variant("o", SERVICE), "Handle": Variant("q", handle),
-                "Flags": Variant("as", flags), "MTU": Variant("q", 247),
-            }}
+            return {
+                bluez.GATT_CHARACTERISTIC: {
+                    "UUID": Variant("s", uuid),
+                    "Service": Variant("o", SERVICE),
+                    "Handle": Variant("q", handle),
+                    "Flags": Variant("as", flags),
+                    "MTU": Variant("q", 247),
+                }
+            }
 
         self.objects = {
             "/org/bluez/hci0": {bluez.ADAPTER: {"Powered": Variant("b", True)}},
-            SERVICE: {bluez.GATT_SERVICE: {
-                "UUID": Variant("s", NUS_UUID), "Primary": Variant("b", True), "Handle": Variant("q", 0x0A),
-            }},
+            SERVICE: {
+                bluez.GATT_SERVICE: {
+                    "UUID": Variant("s", NUS_UUID),
+                    "Primary": Variant("b", True),
+                    "Handle": Variant("q", 0x0A),
+                }
+            },
             RX: char(RX_UUID, 0x0B, ["read", "write"]),
             TX: char(TX_UUID, 0x0D, ["read", "notify"]),
-            CCCD: {bluez.GATT_DESCRIPTOR: {
-                "UUID": Variant("s", "00002902-0000-1000-8000-00805f9b34fb"),
-                "Characteristic": Variant("o", TX), "Handle": Variant("q", 0x0F),
-            }},
+            CCCD: {
+                bluez.GATT_DESCRIPTOR: {
+                    "UUID": Variant("s", "00002902-0000-1000-8000-00805f9b34fb"),
+                    "Characteristic": Variant("o", TX),
+                    "Handle": Variant("q", 0x0F),
+                }
+            },
         }
 
     # The parts of MessageBus the backend uses.
@@ -92,7 +106,9 @@ class FakeBlueZ:
         msg._marshall(False)  # Raises if the body doesn't match the signature.
         method = getattr(self, "do_" + msg.member, None)
         if method is None:
-            reply = Message.new_error(msg, "org.freedesktop.DBus.Error.UnknownMethod", msg.member)
+            reply = Message.new_error(
+                msg, "org.freedesktop.DBus.Error.UnknownMethod", msg.member
+            )
         else:
             reply = Message.new_method_return(msg, *(method(msg) or ("", [])))
         reply.serial = self._next_serial()
@@ -115,15 +131,30 @@ class FakeBlueZ:
         self.loop.call_soon(lambda: [handler(msg) for handler in self.handlers])
 
     def changed(self, path, interface, **props):
-        self.emit(path, bluez.PROPERTIES, "PropertiesChanged", "sa{sv}as", [interface, props, []])
+        self.emit(
+            path,
+            bluez.PROPERTIES,
+            "PropertiesChanged",
+            "sa{sv}as",
+            [interface, props, []],
+        )
 
     def notify(self, path, value):
         self.changed(path, bluez.GATT_CHARACTERISTIC, Value=Variant("ay", value))
 
-    def drop(self, reason="org.bluez.Reason.Remote", message="Connection terminated by remote host"):
+    def drop(
+        self,
+        reason="org.bluez.Reason.Remote",
+        message="Connection terminated by remote host",
+    ):
         self.device["Connected"] = self.device["ServicesResolved"] = Variant("b", False)
         self.emit(DEV, bluez.DEVICE, "Disconnected", "ss", [reason, message])
-        self.changed(DEV, bluez.DEVICE, ServicesResolved=Variant("b", False), Connected=Variant("b", False))
+        self.changed(
+            DEV,
+            bluez.DEVICE,
+            ServicesResolved=Variant("b", False),
+            Connected=Variant("b", False),
+        )
 
     def do_AddMatch(self, msg):
         pass
@@ -136,7 +167,13 @@ class FakeBlueZ:
 
     def do_StartDiscovery(self, msg):
         self.objects[DEV] = {bluez.DEVICE: self.device}
-        self.emit("/", bluez.OBJECT_MANAGER, "InterfacesAdded", "oa{sa{sv}}", [DEV, {bluez.DEVICE: self.device}])
+        self.emit(
+            "/",
+            bluez.OBJECT_MANAGER,
+            "InterfacesAdded",
+            "oa{sa{sv}}",
+            [DEV, {bluez.DEVICE: self.device}],
+        )
 
     def do_StopDiscovery(self, msg):
         pass
@@ -176,7 +213,11 @@ def fake(monkeypatch):
 async def test_scan_connect_notify_read_disconnect(fake):
     async with Central(bluez.BlueZBackend()) as central:
         adv = await central.find(name="TW_WANDBLUE", timeout=1)
-        assert (adv.identifier, adv.rssi, adv.manufacturer_data) == (ADDRESS, -60, {0x0059: b"\x01"})
+        assert (adv.identifier, adv.rssi, adv.manufacturer_data) == (
+            ADDRESS,
+            -60,
+            {0x0059: b"\x01"},
+        )
         conn = await central.connect(adv)
         [service] = conn.services
         assert service.uuid == normalize_uuid(NUS_UUID)
@@ -184,7 +225,9 @@ async def test_scan_connect_notify_read_disconnect(fake):
             (normalize_uuid(RX_UUID), Properties.READ | Properties.WRITE),
             (normalize_uuid(TX_UUID), Properties.READ | Properties.NOTIFY),
         ]
-        assert [d.uuid for d in service.characteristics[1].descriptors] == [normalize_uuid(0x2902)]
+        assert [d.uuid for d in service.characteristics[1].descriptors] == [
+            normalize_uuid(0x2902)
+        ]
         assert conn.mtu == 247
         async with conn.subscribe(TX_UUID) as readings:
             fake.notify(TX, b"98.6*F\r\n")

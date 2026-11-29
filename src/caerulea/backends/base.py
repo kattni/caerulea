@@ -83,7 +83,7 @@ class Backend(abc.ABC):
         """Wait until the adapter is ready, asking the user for permission if
         the platform needs it. Raise `AdapterUnavailable` or `PermissionDenied`."""
 
-    async def close(self) -> None:
+    async def close(self) -> None:  # noqa: B027
         """Release the adapter. Connections are already closed when this runs."""
 
     @abc.abstractmethod
@@ -97,7 +97,9 @@ class Backend(abc.ABC):
     async def stop_scan(self) -> None: ...
 
     @abc.abstractmethod
-    async def connect(self, identifier: str, events: ConnectionEvents) -> BackendConnection:
+    async def connect(
+        self, identifier: str, events: ConnectionEvents
+    ) -> BackendConnection:
         """Connect and discover the whole GATT table before returning.
 
         If cancelled, abandon the attempt so the peripheral is not left
@@ -115,7 +117,9 @@ class BackendConnection(abc.ABC):
     async def read(self, characteristic: Characteristic) -> bytes: ...
 
     @abc.abstractmethod
-    async def write(self, characteristic: Characteristic, data: bytes, with_response: bool) -> None: ...
+    async def write(
+        self, characteristic: Characteristic, data: bytes, with_response: bool
+    ) -> None: ...
 
     @abc.abstractmethod
     async def read_descriptor(self, descriptor: Descriptor) -> bytes: ...
