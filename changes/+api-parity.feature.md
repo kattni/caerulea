@@ -1,0 +1,1 @@
+Services, characteristics and descriptors can now be looked up by handle with `Connection.service_by_handle()`, `characteristic_by_handle()` and `descriptor_by_handle()`. `GattError.status` is now an `AttErrorCode` when the platform reports which ATT error the peripheral sent. `Advertisement.native` holds what the platform reported for each advertisement.

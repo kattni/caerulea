@@ -5,6 +5,7 @@ from importlib.metadata import version as _version
 from .central import Central, Connection, Scanner, Subscription
 from .errors import (
     AdapterUnavailable,
+    AttErrorCode,
     AttributeNotFound,
     BluetoothError,
     ConnectionFailed,
@@ -21,6 +22,7 @@ __version__ = _version("caerulea")
 __all__ = [
     "AdapterUnavailable",
     "Advertisement",
+    "AttErrorCode",
     "AttributeNotFound",
     "BluetoothError",
     "Central",

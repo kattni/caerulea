@@ -26,6 +26,7 @@ from uuid import UUID
 
 from ..errors import (
     AdapterUnavailable,
+    AttErrorCode,
     ConnectionFailed,
     DeviceNotFound,
     GattError,
@@ -138,6 +139,7 @@ class FakePeripheral:
             manufacturer_data=dict(self.manufacturer_data),
             service_data=dict(self.service_data),
             connectable=self.connectable,
+            native=self,
         )
 
     def notify(
@@ -270,7 +272,7 @@ class _FakeConnection(BackendConnection):
         fc: FakeCharacteristic = characteristic.native
         async with self._gatt():
             if Properties.READ not in fc.properties:
-                raise GattError("Read not permitted", 0x02)
+                raise GattError("Read not permitted", AttErrorCode.READ_NOT_PERMITTED)
             return fc.on_read() if fc.on_read else fc.value
 
     async def write(
@@ -282,7 +284,7 @@ class _FakeConnection(BackendConnection):
         )
         async with self._gatt():
             if needed not in fc.properties:
-                raise GattError("Write not permitted", 0x03)
+                raise GattError("Write not permitted", AttErrorCode.WRITE_NOT_PERMITTED)
             fc.value = data
             fc.writes.append(data)
             if fc.on_write:
