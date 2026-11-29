@@ -33,6 +33,11 @@ peripheral to connect to it, which in practice means scanning for it first.
 
 The user needs permission to talk to `org.bluez` on the system bus. Most
 distributions allow it by default; some limit it to the `bluetooth` group.
+
+Pairing uses whatever pairing agent is registered with BlueZ, such as the
+desktop's, to ask the user for a passkey or confirmation. With none, BlueZ can
+only pair in ways that need no input ("Just Works"). Unpairing removes the
+device from BlueZ, which then forgets it until a scan finds it again.
 """
 
 from __future__ import annotations
@@ -52,11 +57,13 @@ from dbus_fast.aio import MessageBus
 
 from ..errors import (
     AdapterUnavailable,
+    AttErrorCode,
     BluetoothError,
     ConnectionFailed,
     DeviceNotFound,
     GattError,
     NotConnected,
+    PairingFailed,
     PermissionDenied,
 )
 from ..model import Advertisement, Characteristic, Descriptor, Properties, Service
@@ -110,12 +117,15 @@ ADVERTISING = frozenset(
 NOTIFICATION_BUFFER = 1024
 
 
-def _att_status(text: str) -> int | None:
+def _att_status(text: str) -> AttErrorCode | None:
     """The ATT error code in a BlueZ error message, where there is one. See
     `create_gatt_dbus_error()` in BlueZ's `src/gatt-client.c`."""
     if match := re.search(r"ATT error: 0x([0-9a-f]{2})", text, re.IGNORECASE):
-        return int(match[1], 16)
-    return {"Read not permitted": 0x02, "Write not permitted": 0x03}.get(text)
+        return AttErrorCode(int(match[1], 16))
+    return {
+        "Read not permitted": AttErrorCode.READ_NOT_PERMITTED,
+        "Write not permitted": AttErrorCode.WRITE_NOT_PERMITTED,
+    }.get(text)
 
 
 def _translate(
@@ -165,7 +175,7 @@ def _close_fds(call: asyncio.Future) -> None:
             os.close(fd)
 
 
-def _advertisement(props: dict) -> Advertisement:
+def _advertisement(path: str, props: dict) -> Advertisement:
     return Advertisement(
         identifier=props["Address"],
         name=props.get("Name"),
@@ -179,6 +189,7 @@ def _advertisement(props: dict) -> Advertisement:
         },
         tx_power=props.get("TxPower"),
         connectable=props.get("Connectable"),
+        native=(path, dict(props)),
     )
 
 
@@ -405,7 +416,9 @@ class BlueZBackend(Backend):
                 self._devices.pop(path, None)
                 if (conn := self._connections.get(path)) is not None:
                     conn._lost(
-                        ConnectionFailed(
+                        None
+                        if conn._closing
+                        else ConnectionFailed(
                             f"{conn.address} disconnected: BlueZ removed the device"
                         )
                     )
@@ -439,7 +452,7 @@ class BlueZBackend(Backend):
             and "Address" in props
             and not ADVERTISING.isdisjoint(changed)
         ):
-            adv = _advertisement(props)
+            adv = _advertisement(path, props)
             # Other clients' filters widen what BlueZ reports, so filter here too.
             if not self._scan_uuids or not self._scan_uuids.isdisjoint(
                 (*adv.service_uuids, *adv.service_data)
@@ -511,7 +524,7 @@ class BlueZBackend(Backend):
     # Connecting.
 
     async def connect(
-        self, identifier: str, events: ConnectionEvents
+        self, identifier: str, events: ConnectionEvents, pair: bool = False
     ) -> BackendConnection:
         self._check_adapter()
         address = identifier.upper()
@@ -525,7 +538,7 @@ class BlueZBackend(Backend):
         conn = _Connection(self, path, address, events)
         self._connections[path] = conn
         try:
-            await conn.open()
+            await conn.open(pair)
         except BaseException:
             conn._closed = True
             if self._connections.get(path) is conn:
@@ -584,8 +597,10 @@ class _Connection(BackendConnection):
         self.services = []
         self.mtu = 23
 
-    async def open(self) -> None:
+    async def open(self, pair: bool) -> None:
         b = self.backend
+        if pair:
+            await self._pair()  # This connects, if need be.
         # For LE, BlueZ replies once the link is up, before discovering services.
         await b._call(
             self.path,
@@ -862,6 +877,55 @@ class _Connection(BackendConnection):
             self._release(path)
         elif (ch := self._characteristics.get(path)) is not None:
             self._events.notification(ch, data)
+
+    async def pair(self) -> None:
+        self._check_open()
+        await self._pair()
+
+    async def _pair(self) -> None:
+        b = self.backend
+        try:
+            await b._call(
+                self.path,
+                DEVICE,
+                "Pair",
+                what=f"Couldn't pair with {self.address}",
+                error=PairingFailed,
+                allow={"org.bluez.Error.AlreadyExists"},  # Already paired.
+            )
+        except asyncio.CancelledError:
+            # BlueZ carries on pairing unless told to stop.
+            b._spawn(self._cancel_pairing())
+            raise
+
+    async def _cancel_pairing(self) -> None:
+        try:
+            await self.backend._call(
+                self.path,
+                DEVICE,
+                "CancelPairing",
+                what=f"Couldn't cancel pairing with {self.address}",
+            )
+        except BluetoothError as exc:  # Most likely it had already finished.
+            log.debug("%s", exc)
+
+    async def unpair(self) -> None:
+        self._check_open()
+        self._closing = True  # RemoveDevice disconnects.
+        try:
+            await self.backend._call(
+                self.backend._adapter_path,
+                ADAPTER,
+                "RemoveDevice",
+                "o",
+                [self.path],
+                what=f"Couldn't unpair from {self.address}",
+                error=PairingFailed,
+            )
+        except BaseException:
+            self._closing = False
+            raise
+        self._lost(None)
 
     async def disconnect(self) -> None:
         if self._closed or self._closing:

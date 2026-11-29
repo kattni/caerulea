@@ -41,6 +41,11 @@ the core's timeout cancels it. The session's status reports disconnection
 unless another app holds it, and reports the disconnection at once: Windows'
 own confirmation can take over a minute, or never come if another app is
 connected.
+
+Pairing: only pairing that needs no input ("Just Works") is supported, through
+custom pairing that accepts the confirmation itself. Each protection level is
+tried from strongest to weakest, as bleak does, since Windows refuses a level
+the peripheral can't meet rather than falling back.
 """
 
 from __future__ import annotations
@@ -72,16 +77,25 @@ from winrt.windows.devices.bluetooth.genericattributeprofile import (
     GattSessionStatus,
     GattWriteOption,
 )
+from winrt.windows.devices.enumeration import (
+    DeviceInformation,
+    DevicePairingKinds,
+    DevicePairingProtectionLevel,
+    DevicePairingResultStatus,
+    DeviceUnpairingResultStatus,
+)
 from winrt.windows.devices.radios import RadioState
 from winrt.windows.storage.streams import Buffer
 
 from ..errors import (
     AdapterUnavailable,
+    AttErrorCode,
     BluetoothError,
     ConnectionFailed,
     DeviceNotFound,
     GattError,
     NotConnected,
+    PairingFailed,
     PermissionDenied,
 )
 from ..model import Advertisement, Characteristic, Descriptor, Properties, Service
@@ -114,6 +128,13 @@ _SCAN_STOPPED = {
 }
 
 _ADDRESS = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$", re.IGNORECASE)
+
+#: Pairing attempts, strongest first. None means Windows' default level.
+_PROTECTION_LEVELS = (
+    DevicePairingProtectionLevel.ENCRYPTION_AND_AUTHENTICATION,
+    DevicePairingProtectionLevel.ENCRYPTION,
+    None,
+)
 
 
 def _bytes(buffer) -> bytes:
@@ -206,18 +227,21 @@ def _failure(result, what: str, connecting: bool = False) -> BluetoothError | No
     if status == GattCommunicationStatus.ACCESS_DENIED:
         return PermissionDenied(f"{what}: Windows denied access to the peripheral")
     code = (
-        result.protocol_error
+        AttErrorCode(result.protocol_error)
         if status == GattCommunicationStatus.PROTOCOL_ERROR
+        and result.protocol_error is not None
         else None
     )
     if status == GattCommunicationStatus.UNREACHABLE:
         message = f"{what} failed: the peripheral is unreachable"
     elif code is not None:
-        message = f"{what} failed with an ATT error"
+        message = f"{what} failed"
     else:
         message = f"{what} failed (GattCommunicationStatus {int(status)})"
     if connecting:
-        return ConnectionFailed(message if code is None else f"{message} ({code:#04x})")
+        return ConnectionFailed(
+            message if code is None else f"{message} with ATT error {code:#04x}"
+        )
     return GattError(message, code)
 
 
@@ -253,6 +277,7 @@ def _packet(args) -> tuple[bool, Advertisement]:
         service_data=service_data,
         tx_power=tx_power,
         connectable=_CONNECTABLE.get(kind),
+        native=args,
     )
 
 
@@ -397,13 +422,13 @@ class WinRTBackend(Backend):
     # Connecting.
 
     async def connect(
-        self, identifier: str, events: ConnectionEvents
+        self, identifier: str, events: ConnectionEvents, pair: bool = False
     ) -> BackendConnection:
         self._check_radio()
         conn = _Connection(self, _parse_address(identifier), identifier.upper(), events)
         self._connections.add(conn)
         try:
-            await conn.open()
+            await conn.open(pair)
         except BaseException:
             self._connections.discard(conn)
             raise
@@ -446,7 +471,7 @@ class _Connection(BackendConnection):
             self._tokens.remove(entry)
             _quietly(getattr(entry[0], f"remove_{entry[1]}"), entry[2])
 
-    async def open(self) -> None:
+    async def open(self, pair: bool) -> None:
         self._active = self.backend.loop.create_future()
         try:
             device = await self._call(
@@ -457,6 +482,8 @@ class _Connection(BackendConnection):
                     f"Windows doesn't know {self.identifier}; scan for it first"
                 )
             self._device = device
+            if pair:
+                await self.pair()  # This connects, if need be.
             session = await self._call(
                 lambda: GattSession.from_device_id_async(device.bluetooth_device_id)
             )
@@ -700,12 +727,95 @@ class _Connection(BackendConnection):
             if not (enabled and succeeded):
                 self._unwatch(c)
 
+    # Pairing.
+
+    async def _pairing(self, what: str):
+        """The peripheral's `DeviceInformationPairing`, freshly fetched, since
+        the one `BluetoothLEDevice` holds isn't kept up to date."""
+        if self._closed:
+            raise NotConnected(f"{self.identifier} is disconnected")
+        try:
+            info = await _await(
+                lambda: DeviceInformation.create_from_id_async(self._device.device_id)
+            )
+        except OSError as exc:
+            raise PairingFailed(f"{what}: {exc}") from exc
+        return info.pairing
+
+    async def pair(self) -> None:
+        what = f"Couldn't pair with {self.identifier}"
+        pairing = await self._pairing(what)
+        if pairing.is_paired:
+            return
+        if not pairing.can_pair:
+            raise PairingFailed(f"{what}: Windows says it can't be paired")
+        custom = pairing.custom
+        kind = DevicePairingKinds.CONFIRM_ONLY
+        not_met = DevicePairingResultStatus.PROTECTION_LEVEL_COULD_NOT_BE_MET
+        token = custom.add_pairing_requested(_accept_pairing)
+        try:
+            for level in _PROTECTION_LEVELS:
+                if level is None:
+                    start = functools.partial(custom.pair_async, kind)
+                else:
+                    start = functools.partial(
+                        custom.pair_with_protection_level_async, kind, level
+                    )
+                status = (await self._call(start)).status
+                if status != not_met:
+                    break
+                log.debug("%s: protection level %s not met", self.identifier, level)
+        except GattError as exc:  # How _call() reports a WinRT error.
+            raise PairingFailed(f"{what}: {exc}") from exc
+        finally:
+            _quietly(custom.remove_pairing_requested, token)
+        if status not in (
+            DevicePairingResultStatus.PAIRED,
+            DevicePairingResultStatus.ALREADY_PAIRED,
+        ):
+            raise PairingFailed(f"{what}: Windows reported {_name(status)}")
+
+    async def unpair(self) -> None:
+        what = f"Couldn't unpair from {self.identifier}"
+        if self._closed:
+            raise NotConnected(f"{self.identifier} is disconnected")
+        self._closing = True  # Unpairing drops the link.
+        try:
+            pairing = await self._pairing(what)
+            try:
+                result = await _await(pairing.unpair_async)
+            except OSError as exc:
+                raise PairingFailed(f"{what}: {exc}") from exc
+            if result.status not in (
+                DeviceUnpairingResultStatus.UNPAIRED,
+                DeviceUnpairingResultStatus.ALREADY_UNPAIRED,
+            ):
+                raise PairingFailed(f"{what}: Windows reported {_name(result.status)}")
+        except BaseException:
+            self._closing = False
+            raise
+        await self._release()
+
     async def disconnect(self) -> None:
         if self._closed or self._closing:
             return
         self._closing = True
+        await self._release()
+
+    async def _release(self) -> None:
         self._unwatch()
         # bleak found that closing services straight after removing handlers
         # can hang, and gives handlers already running a moment to finish.
         await asyncio.sleep(0.1)
         self._lost(None)
+
+
+@_guarded
+def _accept_pairing(sender, args) -> None:
+    """Accept Windows' request to confirm a "Just Works" pairing. Called on a
+    thread-pool thread, and must answer before returning."""
+    args.accept()
+
+
+def _name(status) -> str:
+    return getattr(status, "name", str(status))
