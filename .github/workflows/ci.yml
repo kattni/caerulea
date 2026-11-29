@@ -64,14 +64,11 @@ jobs:
       fail-fast: false
       matrix:
         platform: [ "macos-latest", "ubuntu-latest", "windows-latest" ]
+        # Python 3.16 isn't tested yet: it removes asyncio's event loop policies,
+        # which pytest-asyncio 1.x still uses (fixed in pytest-asyncio 2.0). Add it
+        # here (macOS and Linux only; winrt-runtime doesn't publish wheels for
+        # pre-release Pythons) once a stable pytest-asyncio 2.0 is out.
         python-version: [ "3.11", "3.12", "3.13", "3.14", "3.15" ]
-        include:
-          # Also run the next Python release, where its dependencies allow;
-          # winrt-runtime doesn't publish wheels for pre-release Pythons.
-          - platform: "macos-latest"
-            python-version: "3.16"
-          - platform: "ubuntu-latest"
-            python-version: "3.16"
 
     steps:
       - name: Checkout
