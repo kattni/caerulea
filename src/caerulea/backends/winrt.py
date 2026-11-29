@@ -55,12 +55,13 @@ import functools
 import logging
 import re
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from winrt.system import unbox_string
 from winrt.windows.devices.bluetooth import (
     BluetoothAdapter,
+    BluetoothAddressType,
     BluetoothCacheMode,
     BluetoothConnectionStatus,
     BluetoothDeviceId,
@@ -307,8 +308,35 @@ def _merge(packet: Advertisement, other: Advertisement | None) -> Advertisement:
 class WinRTBackend(Backend):
     name = "winrt"
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        cached_services: bool = False,
+        address_type: Literal["public", "random"] | None = None,
+    ) -> None:
+        """`cached_services=True` lets Windows answer service discovery from
+        its cache instead of asking the peripheral, which is much quicker for
+        one it has connected to before. Leave it off for a peripheral whose
+        services can change, such as one under development.
+
+        `address_type` is the kind of address the peripheral uses, `"public"`
+        or `"random"`, for one that Windows can't connect to without being
+        told. By default Windows works it out."""
         super().__init__()
+        kinds = {
+            "public": BluetoothAddressType.PUBLIC,
+            "random": BluetoothAddressType.RANDOM,
+        }
+        if address_type is not None and address_type not in kinds:
+            raise ValueError(
+                f"address_type must be 'public' or 'random', not {address_type!r}"
+            )
+        self._address_type = None if address_type is None else kinds[address_type]
+        self._cache_mode = (
+            BluetoothCacheMode.CACHED
+            if cached_services
+            else BluetoothCacheMode.UNCACHED
+        )
         self._radio = None
         self._watcher = None
         self._watcher_tokens: list[tuple[Callable, object]] = []
@@ -505,8 +533,14 @@ class _Connection(BackendConnection):
     async def open(self, services: Sequence[UUID] | None) -> None:
         self._active = self.backend.loop.create_future()
         try:
+            address_type = self.backend._address_type
+            args = (
+                (self.address,)
+                if address_type is None
+                else (self.address, address_type)
+            )
             device = await self._call(
-                lambda: BluetoothLEDevice.from_bluetooth_address_async(self.address)
+                lambda: BluetoothLEDevice.from_bluetooth_address_async(*args)
             )
             if device is None:
                 raise UnknownDevice(f"Windows doesn't know {self.identifier}")
@@ -545,7 +579,7 @@ class _Connection(BackendConnection):
         self._opened = True
 
     async def _discover(self, wanted: Sequence[UUID] | None) -> None:
-        mode = BluetoothCacheMode.UNCACHED
+        mode = self.backend._cache_mode
         device = self._device
         if wanted is None:
             requests = [lambda: device.get_gatt_services_async(mode)]

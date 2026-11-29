@@ -164,6 +164,9 @@ def winrt(monkeypatch):
         "winrt.system": {"unbox_string": str},
         "winrt.windows.devices.bluetooth": {
             "BluetoothAdapter": ns(get_default_async=lambda: Op(adapter)),
+            "BluetoothAddressType": enum.IntEnum(
+                "BluetoothAddressType", {"PUBLIC": 0, "RANDOM": 1, "UNSPECIFIED": 2}
+            ),
             "BluetoothCacheMode": enum.IntEnum(
                 "BluetoothCacheMode", {"CACHED": 0, "UNCACHED": 1}
             ),
@@ -294,3 +297,20 @@ async def test_connect_discovers_only_the_services_asked_for(winrt):
     async with Central(winrt.WinRTBackend()) as central:
         conn = await central.connect("AA:BB:CC:DD:EE:FF", services=[SERVICE])
         assert [s.uuid for s in conn.services] == [SERVICE]
+
+
+async def test_cached_services_and_address_type(winrt, monkeypatch):
+    device, requests, modes = Device(ADDRESS, []), [], []
+    device.get_gatt_services_async = lambda mode: (
+        modes.append(mode) or Op(ok(services=[]))
+    )
+    monkeypatch.setattr(
+        winrt.BluetoothLEDevice,
+        "from_bluetooth_address_async",
+        lambda *args: requests.append(args) or Op(device),
+    )
+    backend = winrt.WinRTBackend(cached_services=True, address_type="random")
+    async with Central(backend) as central:
+        await central.connect("AA:BB:CC:DD:EE:FF")
+    assert requests == [(ADDRESS, winrt.BluetoothAddressType.RANDOM)]
+    assert modes == [winrt.BluetoothCacheMode.CACHED]
