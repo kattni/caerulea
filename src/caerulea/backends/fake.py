@@ -177,6 +177,10 @@ class FakeBackend(Backend):
         self.unavailable = unavailable
         self.permission_denied = permission_denied
         self.scanning = False
+        #: The service UUIDs the latest scan was started with; empty means all.
+        self.scan_uuids: frozenset[UUID] = frozenset()
+        #: Whether the latest scan was started passive.
+        self.passive = False
         self._scan_task: asyncio.Task | None = None
 
     async def open(self) -> None:
@@ -185,8 +189,12 @@ class FakeBackend(Backend):
         if self.unavailable:
             raise AdapterUnavailable(self.unavailable)
 
-    async def start_scan(self, service_uuids: Sequence[UUID]) -> None:
+    async def start_scan(
+        self, service_uuids: Sequence[UUID], *, passive: bool = False
+    ) -> None:
         self.scanning = True
+        self.scan_uuids = frozenset(service_uuids)
+        self.passive = passive
         self._scan_task = asyncio.get_running_loop().create_task(
             self._advertise(set(service_uuids))
         )

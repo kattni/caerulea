@@ -1,6 +1,7 @@
 """Command-line tools for exploring BLE peripherals.
 
-    caerulea scan [--timeout S] [--name NAME] [--service UUID] [--every-packet]
+    caerulea scan [--timeout S] [--name NAME] [--service UUID] [--passive]
+                  [--every-packet]
     caerulea explore TARGET [--no-read]
     caerulea listen TARGET [UUID ...] [--duration S] [--reconnect] [--log FILE]
     caerulea write TARGET UUID HEX [--no-response]
@@ -74,7 +75,9 @@ async def cmd_scan(central: Central, args) -> None:
     services = [args.service] if args.service else []
     seen: dict[str, Advertisement] = {}
     content: dict[str, tuple] = {}
-    async with central.scan(service_uuids=services, timeout=args.timeout) as scanner:
+    async with central.scan(
+        service_uuids=services, passive=args.passive, timeout=args.timeout
+    ) as scanner:
         async for adv in scanner:
             if args.name and adv.name != args.name:
                 continue
@@ -243,6 +246,9 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--timeout", type=float, default=10.0)
     p.add_argument("--name", help="only show peripherals with this name")
     p.add_argument("--service", help="only peripherals advertising this service UUID")
+    p.add_argument(
+        "--passive", action="store_true", help="scan without sending scan requests"
+    )
     p.add_argument(
         "--every-packet",
         action="store_true",

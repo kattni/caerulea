@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterable
-from typing import Generic, Self, TypeVar
+from collections.abc import Awaitable, Callable, Iterable, Sequence
+from typing import Generic, NamedTuple, Self, TypeVar
+from uuid import UUID
 
 from .backends import Backend, BackendConnection, default_backend
 from .errors import BluetoothError, DeviceNotFound, NotConnected
@@ -56,6 +57,36 @@ def _consume(task: asyncio.Future) -> None:
         task.exception()
 
 
+class _ScanOptions(NamedTuple):
+    """What a backend scan was started with."""
+
+    #: Empty means every peripheral.
+    service_uuids: frozenset[UUID]
+    passive: bool
+
+    @classmethod
+    def union(cls, scanners: Sequence[Scanner]) -> _ScanOptions | None:
+        """Options that serve every scanner: no service filter if any scanner
+        has none, and passive only if every scanner is."""
+        if not scanners:
+            return None
+        if all(s._wanted for s in scanners):
+            uuids = frozenset().union(*(s._wanted for s in scanners))
+        else:
+            uuids = frozenset()
+        return cls(uuids, all(s.passive for s in scanners))
+
+    def covers(self, other: _ScanOptions) -> bool:
+        """Whether a scan with these options reports everything `other` asks
+        for, in the same mode. A scan wider than needed is kept rather than
+        restarted, since Android allows only 5 scan starts per 30 seconds."""
+        if self.passive != other.passive:
+            return False
+        if not self.service_uuids:
+            return True
+        return bool(other.service_uuids) and self.service_uuids >= other.service_uuids
+
+
 class Central:
     """The local adapter, acting as a BLE central.
 
@@ -75,7 +106,14 @@ class Central:
         self._backend = backend
         self._opened = False
         self._open_lock = asyncio.Lock()
-        self._scanner: Scanner | None = None
+        #: Every scanner entered and not yet stopped, including failed ones.
+        self._scanners: list[Scanner] = []
+        #: Held while the backend scan is started, stopped or restarted.
+        self._scan_lock = asyncio.Lock()
+        #: What the backend scan is running with, or None if it isn't.
+        self._scan_options: _ScanOptions | None = None
+        #: The backend scan failed, and still needs `stop_scan()` to clean up.
+        self._scan_dead = False
         self._connections: set[Connection] = set()
 
     @property
@@ -104,8 +142,11 @@ class Central:
         """Stop scanning, disconnect everything, and release the adapter."""
         if not self._opened:
             return
-        if self._scanner is not None:
-            await self._scanner.stop()
+        async with self._scan_lock:
+            for scanner in self._scanners:
+                scanner._close()
+            self._scanners.clear()
+            await self._settle_scan()
         for conn in list(self._connections):
             try:
                 await conn.disconnect()
@@ -125,6 +166,7 @@ class Central:
         self,
         *,
         service_uuids: Iterable[UUIDLike] = (),
+        passive: bool = False,
         timeout: float | None = None,
         max_queued: int = 1024,
     ) -> Scanner:
@@ -138,11 +180,51 @@ class Central:
         ```
 
         Every advertising packet is reported, so expect repeats. Iteration ends
-        when `timeout` passes.
+        when `timeout` passes. `service_uuids` limits the scan to peripherals
+        that advertise one of them.
+
+        Several scans can run at once, each with its own options. The adapter
+        runs one scan that covers them all, restarting it with new options
+        when it no longer does, and each scanner sees only what it asked for.
+
+        `passive=True` listens without sending scan requests. Peripherals can't
+        tell they've been seen, and their scan responses, which often carry
+        the name, don't arrive. The adapter scans passively only while every
+        running scan asks to; otherwise it scans actively for all of them.
+        Platforms differ:
+
+        * CoreBluetooth can't scan passively, and raises `BluetoothError`.
+        * BlueZ needs `BlueZBackend(or_patterns=...)`, and reports only
+          advertisements that match one of them.
+        * Android 16 QPR2 (API 36.1) and later scan passively. Earlier
+          versions use `SCAN_MODE_OPPORTUNISTIC`, which starts no scan of its
+          own and reports only what other apps' scans find.
         """
         return Scanner(
-            self, [normalize_uuid(u) for u in service_uuids], timeout, max_queued
+            self,
+            [normalize_uuid(u) for u in service_uuids],
+            timeout,
+            max_queued,
+            passive=passive,
         )
+
+    async def discover(
+        self,
+        timeout: float = 5.0,
+        *,
+        service_uuids: Iterable[UUIDLike] = (),
+        passive: bool = False,
+    ) -> dict[str, Advertisement]:
+        """Scan for `timeout` seconds and return the latest advertisement from
+        each peripheral seen, keyed by `identifier`. The other arguments are
+        as for `scan()`."""
+        seen: dict[str, Advertisement] = {}
+        async with self.scan(
+            service_uuids=service_uuids, passive=passive, timeout=timeout
+        ) as scanner:
+            async for adv in scanner:
+                seen[adv.identifier] = adv
+        return seen
 
     async def find(
         self,
@@ -151,9 +233,11 @@ class Central:
         identifier: str | None = None,
         service_uuid: UUIDLike | None = None,
         match: Callable[[Advertisement], bool] | None = None,
+        passive: bool = False,
         timeout: float | None = 10.0,
     ) -> Advertisement:
-        """Scan until an advertisement matches every criterion given."""
+        """Scan until an advertisement matches every criterion given.
+        `passive` is as for `scan()`."""
         if (
             name is None
             and identifier is None
@@ -172,7 +256,9 @@ class Central:
                 and (match is None or match(adv))
             )
 
-        async with self.scan(service_uuids=services, timeout=timeout) as scanner:
+        async with self.scan(
+            service_uuids=services, passive=passive, timeout=timeout
+        ) as scanner:
             async for adv in scanner:
                 if matches(adv):
                     return adv
@@ -221,37 +307,96 @@ class Central:
 
     async def _start_scan(self, scanner: Scanner) -> None:
         await self.open()
-        if self._scanner is not None:
-            raise BluetoothError(
-                "A scan is already running; only one can run at a time"
-            )
-        self._scanner = scanner
-        self.backend.on_advertisement = scanner._mailbox.push
-        self.backend.on_scan_error = scanner._fail
-        try:
-            await self.backend.start_scan(scanner.service_uuids)
-        except BaseException:
-            self.backend.on_advertisement = self.backend.on_scan_error = None
-            self._scanner = None
-            raise
+        self.backend.check_scan(passive=scanner.passive)
+        async with self._scan_lock:
+            self._scanners.append(scanner)
+            try:
+                await self._update_scan()
+            except BaseException:
+                self._scanners.remove(scanner)
+                await self._settle_scan()  # Back to what the others need.
+                raise
 
     async def _stop_scan(self, scanner: Scanner) -> None:
-        if self._scanner is not scanner:
+        async with self._scan_lock:
+            if scanner in self._scanners:
+                self._scanners.remove(scanner)
+            await self._settle_scan()
+
+    async def _update_scan(self) -> None:
+        """Start, restart or stop the backend scan so it covers every scanner
+        still running. Call with `_scan_lock` held."""
+        wanted = _ScanOptions.union([s for s in self._scanners if s._error is None])
+        current = self._scan_options
+        if wanted is not None and current is not None and current.covers(wanted):
             return
-        self.backend.on_advertisement = self.backend.on_scan_error = None
-        self._scanner = None
-        await self.backend.stop_scan()
+        backend = self.backend
+        if current is not None or self._scan_dead:
+            self._scan_options = None
+            self._scan_dead = True  # Until stop_scan() succeeds.
+            await backend.stop_scan()
+            self._scan_dead = False
+        if wanted is None:
+            backend.on_advertisement = backend.on_scan_error = None
+            return
+        backend.on_advertisement = self._advertisement
+        backend.on_scan_error = self._scan_failed
+        self._scan_options = wanted
+        log.debug(
+            "Starting a %s scan for %s",
+            "passive" if wanted.passive else "active",
+            ", ".join(describe_uuid(u) for u in sorted(wanted.service_uuids))
+            or "everything",
+        )
+        try:
+            await backend.start_scan(
+                sorted(wanted.service_uuids), passive=wanted.passive
+            )
+        except BaseException:
+            self._scan_options = None
+            self._scan_dead = True
+            raise
+
+    async def _settle_scan(self) -> None:
+        """`_update_scan()`, failing every running scanner if that fails."""
+        try:
+            await self._update_scan()
+        except Exception as exc:  # noqa: BLE001 - It reaches the scanners.
+            log.debug("Couldn't restart scanning: %s", exc)
+            self._scan_failed(exc)
+
+    # Called by the backend, on the loop thread.
+
+    def _advertisement(self, advertisement: Advertisement) -> None:
+        for scanner in self._scanners:
+            scanner._offer(advertisement)
+
+    def _scan_failed(self, error: BaseException) -> None:
+        """The backend scan stopped: fail every scanner running on it."""
+        self._scan_options = None
+        self._scan_dead = True
+        for scanner in self._scanners:
+            if scanner._error is None:
+                scanner._fail(error)
 
 
 class Scanner:
     """A running scan. See `Central.scan()`."""
 
     def __init__(
-        self, central: Central, service_uuids, timeout: float | None, max_queued: int
+        self,
+        central: Central,
+        service_uuids: list[UUID],
+        timeout: float | None,
+        max_queued: int,
+        *,
+        passive: bool = False,
     ):
         self._central = central
         self.service_uuids = service_uuids
+        self.passive = passive
         self.timeout = timeout
+        self._wanted = frozenset(service_uuids)
         self._mailbox: _Mailbox[Advertisement] = _Mailbox(max_queued)
         self._deadline: float | None = None
         self._running = False
@@ -262,9 +407,20 @@ class Scanner:
         """Advertisements discarded because nobody was reading them fast enough."""
         return self._mailbox.dropped
 
+    def _offer(self, adv: Advertisement) -> None:
+        """Queue `adv` if this scan wants it. The backend scan may be wider."""
+        if not self._wanted or not self._wanted.isdisjoint(
+            (*adv.service_uuids, *adv.service_data)
+        ):
+            self._mailbox.push(adv)
+
     def _fail(self, error: BaseException) -> None:
         """The platform stopped the scan; iteration raises `error`."""
         self._error = error
+        self._mailbox.close()
+
+    def _close(self) -> None:
+        self._running = False
         self._mailbox.close()
 
     async def __aenter__(self) -> Self:
@@ -279,8 +435,7 @@ class Scanner:
 
     async def stop(self) -> None:
         if self._running:
-            self._running = False
-            self._mailbox.close()
+            self._close()
             await self._central._stop_scan(self)
 
     def __aiter__(self) -> Scanner:

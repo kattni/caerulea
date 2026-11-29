@@ -276,7 +276,9 @@ class AndroidBackend(Backend):
 
     # Scanning.
 
-    async def start_scan(self, service_uuids: Sequence[UUID]) -> None:
+    async def start_scan(
+        self, service_uuids: Sequence[UUID], *, passive: bool = False
+    ) -> None:
         scanner = self._adapter.getBluetoothLeScanner()
         if scanner is None:
             raise AdapterUnavailable("Bluetooth is turned off")
@@ -289,11 +291,26 @@ class AndroidBackend(Backend):
                     .setServiceUuid(ParcelUuid.fromString(str(u)))
                     .build()
                 )
-        settings = (
-            ScanSettings.Builder()
-            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-            .build()
-        )
+        builder = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+        if passive:
+            # Android 16 QPR2 (API 36.1) added passive scanning. Before that,
+            # the nearest thing is an opportunistic scan, which sends nothing
+            # because it starts no scan at all: it reports what other apps'
+            # scans find. bleak makes the same choice.
+            if hasattr(ScanSettings, "SCAN_TYPE_PASSIVE"):
+                builder.setScanType(ScanSettings.SCAN_TYPE_PASSIVE)
+            else:
+                log.debug(
+                    "No passive scanning on this Android; scanning opportunistically"
+                )
+                builder.setScanMode(ScanSettings.SCAN_MODE_OPPORTUNISTIC)
+        # Android reports only legacy advertisements unless told otherwise.
+        # A controller without LE extended advertising can't receive extended
+        # ones anyway, so leave its settings alone rather than find out what
+        # setLegacy(False) does there.
+        if SDK >= 26 and self._adapter.isLeExtendedAdvertisingSupported():
+            builder.setLegacy(False).setPhy(ScanSettings.PHY_LE_ALL_SUPPORTED)
+        settings = builder.build()
         self._scanner = scanner
         self._scan_callback = self._proxies.CaeruleaScanCallback(_ScanHandler(self))
         scanner.startScan(filters, settings, self._scan_callback)

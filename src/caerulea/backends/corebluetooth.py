@@ -7,6 +7,9 @@ delegates convert Objective-C values to Python ones on that thread and
 
 Apple platforms hide MAC addresses: `Advertisement.identifier` is a UUID that
 CoreBluetooth assigns per host.
+
+CoreBluetooth always scans actively, so a passive scan raises `BluetoothError`
+rather than quietly sending the scan requests it asked not to send.
 """
 
 from __future__ import annotations
@@ -379,7 +382,13 @@ class CoreBluetoothBackend(Backend):
 
     # Scanning and connecting.
 
-    async def start_scan(self, service_uuids: Sequence[UUID]) -> None:
+    def check_scan(self, *, passive: bool) -> None:
+        if passive:
+            raise BluetoothError("CoreBluetooth can't scan passively")
+
+    async def start_scan(
+        self, service_uuids: Sequence[UUID], *, passive: bool = False
+    ) -> None:
         self._check_state()
         uuids = None
         if service_uuids:
