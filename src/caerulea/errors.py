@@ -28,6 +28,10 @@ class ConnectionFailed(BluetoothError):
     """The connection attempt was refused or dropped before it was usable."""
 
 
+class PairingFailed(BluetoothError):
+    """Pairing was refused, cancelled, or failed."""
+
+
 class NotConnected(BluetoothError):
     """The connection is closed. `__cause__` holds the disconnect reason, if any."""
 

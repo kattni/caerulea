@@ -12,6 +12,7 @@ from .errors import (
     DeviceNotFound,
     GattError,
     NotConnected,
+    PairingFailed,
     PermissionDenied,
 )
 from .model import Advertisement, Characteristic, Descriptor, Properties, Service
@@ -33,6 +34,7 @@ __all__ = [
     "DeviceNotFound",
     "GattError",
     "NotConnected",
+    "PairingFailed",
     "PermissionDenied",
     "Properties",
     "Scanner",

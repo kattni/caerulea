@@ -7,6 +7,10 @@ delegates convert Objective-C values to Python ones on that thread and
 
 Apple platforms hide MAC addresses: `Advertisement.identifier` is a UUID that
 CoreBluetooth assigns per host.
+
+CoreBluetooth has no pairing call. The OS pairs on demand, the first time an
+encrypted characteristic is read or written, so `connect(pair=True)` changes
+nothing and `pair()` and `unpair()` aren't supported.
 """
 
 from __future__ import annotations
@@ -406,7 +410,7 @@ class CoreBluetoothBackend(Backend):
         return None
 
     async def connect(
-        self, identifier: str, events: ConnectionEvents
+        self, identifier: str, events: ConnectionEvents, pair: bool = False
     ) -> BackendConnection:
         self._check_state()
         peripheral = self._peripherals.get(identifier) or self._retrieve(identifier)
@@ -600,6 +604,18 @@ class _Connection(BackendConnection):
             "notify",
             c,
             lambda: self.peripheral.setNotifyValue(enabled, forCharacteristic=c),
+        )
+
+    async def pair(self) -> None:
+        raise NotImplementedError(
+            "CoreBluetooth has no pairing call; it pairs on demand, the first time "
+            "an encrypted characteristic is read or written"
+        )
+
+    async def unpair(self) -> None:
+        raise NotImplementedError(
+            "CoreBluetooth has no call to remove a pairing; the user can remove it "
+            "in Bluetooth settings"
         )
 
     async def disconnect(self) -> None:

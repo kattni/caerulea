@@ -30,6 +30,7 @@ from ..errors import (
     ConnectionFailed,
     DeviceNotFound,
     GattError,
+    PairingFailed,
     PermissionDenied,
 )
 from ..model import Advertisement, Characteristic, Descriptor, Properties, Service
@@ -98,6 +99,7 @@ class FakePeripheral:
         connectable: bool = True,
         advertise_interval: float = 0.02,
         mtu: int = 23,
+        pairable: bool = True,
     ):
         self.identifier = identifier
         self.name = name
@@ -110,6 +112,9 @@ class FakePeripheral:
         self.connectable = connectable
         self.advertise_interval = advertise_interval
         self.mtu = mtu
+        #: Whether pairing succeeds. Set False to make it fail.
+        self.pairable = pairable
+        self.paired = False
         #: Set to False to stop advertising, as a sleeping device would.
         self.advertising = True
         self.services: list[FakeService] = []
@@ -210,7 +215,7 @@ class FakeBackend(Backend):
             await asyncio.sleep(interval)
 
     async def connect(
-        self, identifier: str, events: ConnectionEvents
+        self, identifier: str, events: ConnectionEvents, pair: bool = False
     ) -> BackendConnection:
         peripheral = next(
             (p for p in self.peripherals if p.identifier.lower() == identifier.lower()),
@@ -223,6 +228,12 @@ class FakeBackend(Backend):
             raise ConnectionFailed(f"{identifier} is not accepting connections")
         conn = _FakeConnection(self, peripheral, events)
         peripheral._connections.append(conn)
+        if pair:
+            try:
+                await conn.pair()
+            except BaseException:
+                peripheral._connections.remove(conn)
+                raise
         return conn
 
 
@@ -314,6 +325,16 @@ class _FakeConnection(BackendConnection):
             for fd in fc.descriptors:
                 if fd.uuid == CCCD:
                     fd.value = cccd
+
+    async def pair(self) -> None:
+        async with self._gatt():
+            if not self._peripheral.pairable:
+                raise PairingFailed(f"{self._peripheral.identifier} refused to pair")
+            self._peripheral.paired = True
+
+    async def unpair(self) -> None:
+        self._peripheral.paired = False
+        self._closed(None)
 
     async def disconnect(self) -> None:
         self._backend.post(self._closed, None)
