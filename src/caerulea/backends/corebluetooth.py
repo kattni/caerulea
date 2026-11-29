@@ -7,6 +7,14 @@ delegates convert Objective-C values to Python ones on that thread and
 
 Apple platforms hide MAC addresses: `Advertisement.identifier` is a UUID that
 CoreBluetooth assigns per host.
+
+CoreBluetooth reports read results and notifications through the same delegate
+method, `peripheral:didUpdateValueForCharacteristic:error:`, so a notification
+that arrives while a read of the same characteristic is in flight looks just
+like the read's result. Such a value ends the read unless a subscriber's
+`is_notification` function (see `Connection.subscribe()`) says it is a
+notification. A value that comes with an error always ends the read, since
+notifications can't fail.
 """
 
 from __future__ import annotations
@@ -483,13 +491,23 @@ class _Connection(BackendConnection):
             future.set_result(value)
 
     def _value_updated(self, key: int, data: bytes, info: ErrorInfo | None) -> None:
-        # CoreBluetooth reports read results and notifications the same way.
+        # CoreBluetooth reports read results and notifications the same way;
+        # see the module docstring.
+        ch = self._characteristics.get(key)
         pending = self._pending
-        if pending is not None and pending[0] == "read" and pending[1] == key:
+        if (
+            pending is not None
+            and pending[:2] == ("read", key)
+            and (
+                info is not None
+                or ch is None
+                or not self._events.is_notification(ch, data)
+            )
+        ):
             self._done("read", key, info, data)
         elif info is not None:
             log.warning("Notification error: %s", info[2])
-        elif (ch := self._characteristics.get(key)) is not None:
+        elif ch is not None:
             self._events.notification(ch, data)
 
     def _detach(self) -> None:

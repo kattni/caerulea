@@ -316,6 +316,9 @@ class _Events:
     def notification(self, characteristic: Characteristic, data: bytes) -> None:
         self._connection._deliver(characteristic, data)
 
+    def is_notification(self, characteristic: Characteristic, data: bytes) -> bool:
+        return self._connection._is_notification(characteristic, data)
+
     def disconnected(self, error: BaseException | None) -> None:
         self._connection._lost(error)
 
@@ -466,18 +469,31 @@ class Connection:
         )
 
     def subscribe(
-        self, characteristic: Characteristic | UUIDLike, *, max_queued: int = 1024
+        self,
+        characteristic: Characteristic | UUIDLike,
+        *,
+        max_queued: int = 1024,
+        is_notification: Callable[[bytes], bool] | None = None,
     ) -> Subscription:
         """Receive notifications or indications. Use the result as an async
         context manager; it is an async iterator of `bytes` payloads that ends
-        when the connection closes."""
+        when the connection closes.
+
+        `is_notification` matters only on Apple platforms, where CoreBluetooth
+        reports read results and notifications the same way. While a read of
+        this characteristic is in flight, the first value to arrive is taken as
+        its result, even if it was a notification. If the two can be told apart
+        by their contents, pass a function that returns True for a
+        notification, and those values come here instead of ending the read.
+        If it returns True for the read's real result, the read times out.
+        Other platforms tell the two apart themselves and never call it."""
         ch = self._char(characteristic)
         if not ch.properties & (Properties.NOTIFY | Properties.INDICATE):
             raise BluetoothError(
                 f"{describe_uuid(ch.uuid)} cannot notify or indicate "
                 f"({ch.properties.describe()})"
             )
-        return Subscription(self, ch, max_queued)
+        return Subscription(self, ch, max_queued, is_notification)
 
     async def disconnect(self, *, timeout: float = 5.0) -> None:
         """Disconnect. Any operation in flight fails with `NotConnected`."""
@@ -599,6 +615,20 @@ class Connection:
         for sub in subs:
             sub._mailbox.push(data)
 
+    def _is_notification(self, characteristic: Characteristic, data: bytes) -> bool:
+        for sub in self._subscribers.get(characteristic, ()):
+            if sub._is_notification is None:
+                continue
+            try:
+                if sub._is_notification(data):
+                    return True
+            except Exception:
+                log.exception(
+                    "is_notification() failed on %s; taking it as the read's result",
+                    data.hex(" "),
+                )
+        return False
+
     def _lost(self, error: BaseException | None) -> None:
         if self._closed.is_set():
             return
@@ -618,11 +648,16 @@ class Subscription:
     """Notifications from one characteristic. See `Connection.subscribe()`."""
 
     def __init__(
-        self, connection: Connection, characteristic: Characteristic, max_queued: int
+        self,
+        connection: Connection,
+        characteristic: Characteristic,
+        max_queued: int,
+        is_notification: Callable[[bytes], bool] | None = None,
     ):
         self.connection = connection
         self.characteristic = characteristic
         self._mailbox: _Mailbox[bytes] = _Mailbox(max_queued)
+        self._is_notification = is_notification
 
     @property
     def dropped(self) -> int:

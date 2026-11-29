@@ -20,6 +20,9 @@ What a backend must do:
 * Report each received notification with `ConnectionEvents.notification()`,
   and every disconnection, expected or not, exactly once with
   `ConnectionEvents.disconnected()`.
+* Where the platform reports read results and notifications the same way, as
+  CoreBluetooth does, ask `ConnectionEvents.is_notification()` about each
+  value that arrives while a read of that characteristic is in flight.
 """
 
 from __future__ import annotations
@@ -40,6 +43,12 @@ class ConnectionEvents(Protocol):
     """Implemented by the core; called by backends on the event loop thread."""
 
     def notification(self, characteristic: Characteristic, data: bytes) -> None: ...
+
+    def is_notification(self, characteristic: Characteristic, data: bytes) -> bool:
+        """Whether `data`, which arrived while a read of `characteristic` was
+        in flight, is a notification rather than the read's result. False
+        means no subscriber knows, and the value should end the read."""
+        ...
 
     def disconnected(self, error: BaseException | None) -> None: ...
 

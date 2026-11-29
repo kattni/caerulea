@@ -1,0 +1,1 @@
+On Apple platforms, `Connection.subscribe()` takes an `is_notification` function that tells notifications from read results, so a notification that arrives during a read of the same characteristic no longer ends the read. On Linux, `BlueZBackend(acquire_notify=True)` subscribes with BlueZ's `AcquireNotify`, which delivers notifications over a socket instead of as D-Bus signals.

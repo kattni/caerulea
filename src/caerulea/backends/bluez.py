@@ -22,6 +22,12 @@ characteristic is in flight, its `Value` changes are held back. When the read
 returns, one held value equal to the result is dropped as the read's echo and
 the rest are delivered as notifications.
 
+With `acquire_notify=True`, subscribing uses `AcquireNotify` instead of
+`StartNotify`. BlueZ then sends that characteristic's notifications down a
+socket of its own, one per packet, and leaves `Value` alone (see
+`notify_io_cb()` in `src/gatt-client.c`), so only reads change it. Closing the
+socket unsubscribes, and BlueZ closes its end when the peripheral disconnects.
+
 Peripherals are identified by MAC address. BlueZ must already know a
 peripheral to connect to it, which in practice means scanning for it first.
 
@@ -34,7 +40,10 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
+import os
 import re
+import select
+import socket
 from collections.abc import Collection, Sequence
 from uuid import UUID
 
@@ -96,6 +105,10 @@ ADVERTISING = frozenset(
     {"RSSI", "TxPower", "Name", "UUIDs", "ManufacturerData", "ServiceData"}
 )
 
+#: Bytes read per notification from an `AcquireNotify` socket: more than the
+#: largest ATT MTU allows.
+NOTIFICATION_BUFFER = 1024
+
 
 def _att_status(text: str) -> int | None:
     """The ATT error code in a BlueZ error message, where there is one. See
@@ -139,6 +152,19 @@ def _handle(path: str, props: dict) -> int:
     return props.get("Handle") or int(path[-4:], 16)
 
 
+def _hung_up(sock: socket.socket) -> bool:
+    poll = select.poll()
+    poll.register(sock, select.POLLHUP)
+    return bool(poll.poll(0))
+
+
+def _close_fds(call: asyncio.Future) -> None:
+    """Close the file descriptors from an abandoned `_call(fds=True)`."""
+    if not call.cancelled() and call.exception() is None:
+        for fd in call.result():
+            os.close(fd)
+
+
 def _advertisement(props: dict) -> Advertisement:
     return Advertisement(
         identifier=props["Address"],
@@ -159,11 +185,21 @@ def _advertisement(props: dict) -> Advertisement:
 class BlueZBackend(Backend):
     name = "bluez"
 
-    def __init__(self, adapter: str | None = None):
+    def __init__(self, adapter: str | None = None, *, acquire_notify: bool = False):
         """`adapter` names the adapter to use, such as `"hci1"`. By default
-        the first one BlueZ lists is used."""
+        the first one BlueZ lists is used.
+
+        `acquire_notify=True` subscribes with BlueZ's `AcquireNotify`, which
+        sends each characteristic's notifications down a socket of its own,
+        rather than `StartNotify`, which sends each one as a D-Bus signal.
+        That costs less at high notification rates, and notifications that
+        arrive during a read aren't held back until it ends. Some devices have
+        trouble with it, though, so it's off by default. Characteristics that
+        can only indicate, and BlueZ versions without `AcquireNotify`, use
+        `StartNotify` regardless."""
         super().__init__()
         self.adapter = adapter
+        self.acquire_notify = acquire_notify
         self._bus: MessageBus | None = None
         self._adapter_path: str | None = None
         #: Why the adapter can't be used right now, or None if it can.
@@ -177,7 +213,10 @@ class BlueZBackend(Backend):
 
     async def open(self) -> None:
         try:
-            bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+            # AcquireNotify replies with a file descriptor.
+            bus = await MessageBus(
+                bus_type=BusType.SYSTEM, negotiate_unix_fd=self.acquire_notify
+            ).connect()
         except PermissionError as exc:
             raise PermissionDenied(
                 f"Couldn't connect to the D-Bus system bus: {exc}"
@@ -271,10 +310,12 @@ class BlueZBackend(Backend):
         error: type[BluetoothError] = BluetoothError,
         allow: Collection[str] = (),
         destination: str = BLUEZ,
+        fds: bool = False,
     ) -> list:
-        """Call a method and return the reply's body. Error replies raise
-        `error`, translated by `_translate()`, except those named in `allow`,
-        which return an empty body."""
+        """Call a method and return the reply's body, or with `fds=True`, the
+        Unix file descriptors that came with it. Error replies raise `error`,
+        translated by `_translate()`, except those named in `allow`, which
+        return an empty list."""
         bus = self._bus
         if bus is None:
             raise error(f"{what}: the BlueZ backend is closed")
@@ -301,7 +342,7 @@ class BlueZBackend(Backend):
                 else reply.error_name
             )
             raise _translate(reply.error_name, text, what, error)
-        return reply.body
+        return reply.unix_fds if fds else reply.body
 
     async def _managed_objects(
         self, what: str, error: type[BluetoothError]
@@ -529,6 +570,10 @@ class _Connection(BackendConnection):
         #: connection drops first.
         self._ready: asyncio.Future = backend.loop.create_future()
         self._characteristics: dict[str, Characteristic] = {}
+        #: Characteristics that BlueZ offers `AcquireNotify` on.
+        self._acquirable: set[str] = set()
+        #: `AcquireNotify` sockets by characteristic path.
+        self._acquired: dict[str, socket.socket] = {}
         self._holds: dict[str, _ReadHold] = {}
         self._disconnect_reason: str | None = None
         self._closing = False
@@ -598,6 +643,8 @@ class _Connection(BackendConnection):
             )
             svc.characteristics.append(ch)
             characteristics[path] = ch
+            if "NotifyAcquired" in props:
+                self._acquirable.add(path)
             if "MTU" in props:
                 self.mtu = props["MTU"]
         for path, props in mine(GATT_DESCRIPTOR):
@@ -645,6 +692,8 @@ class _Connection(BackendConnection):
             return
         self._closed = True
         self._holds.clear()
+        for path in list(self._acquired):
+            self._release(path)
         if self.backend._connections.get(self.path) is self:
             del self.backend._connections[self.path]
         if not self._ready.done():
@@ -747,14 +796,72 @@ class _Connection(BackendConnection):
 
     async def set_notify(self, characteristic: Characteristic, enabled: bool) -> None:
         self._check_open()
+        path = characteristic.native
+        if not enabled and path in self._acquired:
+            self._release(path)
+            return
+        if enabled and self.backend.acquire_notify and path in self._acquirable:
+            await self._acquire(path)
+            return
         # BlueZ writes the CCCD, choosing indications if notifications aren't supported.
         await self.backend._call(
-            characteristic.native,
+            path,
             GATT_CHARACTERISTIC,
             "StartNotify" if enabled else "StopNotify",
             what="Subscribing failed" if enabled else "Unsubscribing failed",
             error=GattError,
         )
+
+    async def _acquire(self, path: str) -> None:
+        # BlueZ replies once it has written the CCCD.
+        call = asyncio.ensure_future(
+            self.backend._call(
+                path,
+                GATT_CHARACTERISTIC,
+                "AcquireNotify",
+                "a{sv}",
+                [{}],
+                what="Subscribing failed",
+                error=GattError,
+                fds=True,
+            )
+        )
+        try:
+            [fd] = await asyncio.shield(call)
+        except asyncio.CancelledError:
+            # BlueZ subscribes regardless. Closing the socket once it arrives
+            # unsubscribes, so that a later AcquireNotify can succeed.
+            call.add_done_callback(_close_fds)
+            raise
+        sock = socket.socket(fileno=fd)
+        if self._closed:
+            sock.close()
+            raise NotConnected(f"{self.address} is disconnected")
+        sock.setblocking(False)
+        self._acquired[path] = sock
+        self.backend.loop.add_reader(sock, self._notification_ready, path, sock)
+
+    def _release(self, path: str) -> None:
+        """Close an `AcquireNotify` socket, which unsubscribes."""
+        if (sock := self._acquired.pop(path, None)) is not None:
+            self.backend.loop.remove_reader(sock)
+            sock.close()
+
+    def _notification_ready(self, path: str, sock: socket.socket) -> None:
+        try:
+            data = sock.recv(NOTIFICATION_BUFFER)
+        except BlockingIOError:
+            return
+        except OSError as exc:
+            log.debug("Couldn't read notifications from %s: %s", path, exc)
+            data = None
+        # An empty notification and the socket closing both read as b"".
+        if data is None or (not data and _hung_up(sock)):
+            # Usually because the peripheral disconnected.
+            log.debug("BlueZ closed the notification socket for %s", path)
+            self._release(path)
+        elif (ch := self._characteristics.get(path)) is not None:
+            self._events.notification(ch, data)
 
     async def disconnect(self) -> None:
         if self._closed or self._closing:
