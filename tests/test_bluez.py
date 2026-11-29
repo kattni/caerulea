@@ -191,6 +191,21 @@ class FakeBlueZ:
     def do_Disconnect(self, msg):
         self.drop("org.bluez.Reason.Local", "Connection terminated by local host")
 
+    def do_Pair(self, msg):
+        self.device["Paired"] = Variant("b", True)
+        self.changed(DEV, bluez.DEVICE, Paired=Variant("b", True))
+
+    def do_RemoveDevice(self, msg):
+        [path] = msg.body
+        del self.objects[path]
+        self.emit(
+            "/",
+            bluez.OBJECT_MANAGER,
+            "InterfacesRemoved",
+            "oas",
+            [path, [bluez.DEVICE]],
+        )
+
     def do_ReadValue(self, msg):
         value = self.values[msg.path]
         self.notify(msg.path, value)  # BlueZ updates the cached Value before replying.
@@ -250,3 +265,14 @@ async def test_peripheral_disconnects(fake):
             assert [data async for data in readings] == []
         assert isinstance(conn.disconnect_error, ConnectionFailed)
         assert "terminated by remote host" in str(conn.disconnect_error)
+
+
+async def test_pair_and_unpair(fake):
+    async with Central(bluez.BlueZBackend()) as central:
+        adv = await central.find(name="TW_WANDBLUE", timeout=1)
+        conn = await central.connect(adv, pair=True)
+        assert fake.device["Paired"].value
+        await conn.unpair()
+        assert DEV not in fake.objects
+        assert not conn.is_connected
+        assert conn.disconnect_error is None
