@@ -189,6 +189,7 @@ def _advertisement(result) -> Advertisement:
         service_data=service_data,
         tx_power=tx_power,
         connectable=bool(result.isConnectable()) if SDK >= 26 else None,
+        native=result,
     )
 
 

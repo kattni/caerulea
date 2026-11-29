@@ -36,6 +36,7 @@ from rubicon.objc.runtime import load_library, objc_id
 
 from ..errors import (
     AdapterUnavailable,
+    AttErrorCode,
     BluetoothError,
     ConnectionFailed,
     DeviceNotFound,
@@ -90,7 +91,7 @@ def _error_info(error) -> ErrorInfo | None:
 def _gatt_error(info: ErrorInfo, what: str) -> BluetoothError:
     domain, code, message = info
     if domain == "CBATTErrorDomain":
-        return GattError(f"{what}: {message}", code)
+        return GattError(f"{what}: {message}", AttErrorCode(code))
     return BluetoothError(f"{what}: {message} ({domain} {code})")
 
 
@@ -137,6 +138,7 @@ def _advertisement(peripheral, data, rssi) -> Advertisement:
         service_data=service_data,
         tx_power=int(tx_power.intValue) if tx_power is not None else None,
         connectable=bool(connectable.boolValue) if connectable is not None else None,
+        native=(peripheral, data),
     )
 
 

@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from typing import Generic, Self, TypeVar
 
 from .backends import Backend, BackendConnection, default_backend
-from .errors import BluetoothError, DeviceNotFound, NotConnected
+from .errors import AttributeNotFound, BluetoothError, DeviceNotFound, NotConnected
 from .model import Advertisement, Characteristic, Descriptor, Properties, Service, _find
 from .uuids import UUIDLike, describe_uuid, normalize_uuid
 
@@ -48,6 +48,13 @@ class _Mailbox(Generic[T]):
             self._event.clear()
             await self._event.wait()
         return self._items.popleft()
+
+
+def _by_handle(items: Iterable[T], handle: int, kind: str) -> T:
+    for item in items:
+        if item.handle == handle:
+            return item
+    raise AttributeNotFound(f"No {kind} has handle {handle:#06x} on this peripheral")
 
 
 def _consume(task: asyncio.Future) -> None:
@@ -335,7 +342,10 @@ class Connection:
 
     GATT operations are queued and run one at a time, so it is safe to start
     several concurrently. Methods that take a characteristic accept either a
-    `Characteristic` or a UUID; a UUID must be unique on the peripheral.
+    `Characteristic` or a UUID; a UUID must be unique on the peripheral. An
+    `int` there is always a 16- or 32-bit UUID, never an ATT handle: to address
+    an attribute by handle, look it up with `characteristic_by_handle()` or
+    `descriptor_by_handle()` and pass the result.
     """
 
     def __init__(self, central: Central, identifier: str, name: str | None = None):
@@ -397,6 +407,32 @@ class Connection:
             return svc.characteristic(uuid)
         every = [c for s in self.services for c in s.characteristics]
         return _find(every, uuid, "characteristic", "on this peripheral")
+
+    def service_by_handle(self, handle: int) -> Service:
+        """The service whose `handle` is `handle`. See
+        `characteristic_by_handle()` for what a handle means on each platform."""
+        return _by_handle(self.services, handle, "service")
+
+    def characteristic_by_handle(self, handle: int) -> Characteristic:
+        """The characteristic whose `handle` is `handle`.
+
+        On BlueZ and WinRT, `handle` is the peripheral's ATT handle. On
+        CoreBluetooth, which hides ATT handles, and Android, which only
+        exposes its own instance IDs, it is a number that is unique within
+        this connection and may differ from the ATT handle. On those
+        platforms, take handles from the objects in `services` instead of
+        hard-coding them.
+        """
+        every = [c for s in self.services for c in s.characteristics]
+        return _by_handle(every, handle, "characteristic")
+
+    def descriptor_by_handle(self, handle: int) -> Descriptor:
+        """The descriptor whose `handle` is `handle`. See
+        `characteristic_by_handle()` for what a handle means on each platform."""
+        every = [
+            d for s in self.services for c in s.characteristics for d in c.descriptors
+        ]
+        return _by_handle(every, handle, "descriptor")
 
     def _char(self, characteristic: Characteristic | UUIDLike) -> Characteristic:
         if isinstance(characteristic, Characteristic):

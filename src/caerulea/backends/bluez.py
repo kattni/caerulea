@@ -48,6 +48,7 @@ from dbus_fast.aio import MessageBus
 
 from ..errors import (
     AdapterUnavailable,
+    AttErrorCode,
     BluetoothError,
     ConnectionFailed,
     DeviceNotFound,
@@ -103,12 +104,15 @@ ADVERTISING = frozenset(
 )
 
 
-def _att_status(text: str) -> int | None:
+def _att_status(text: str) -> AttErrorCode | None:
     """The ATT error code in a BlueZ error message, where there is one. See
     `create_gatt_dbus_error()` in BlueZ's `src/gatt-client.c`."""
     if match := re.search(r"ATT error: 0x([0-9a-f]{2})", text, re.IGNORECASE):
-        return int(match[1], 16)
-    return {"Read not permitted": 0x02, "Write not permitted": 0x03}.get(text)
+        return AttErrorCode(int(match[1], 16))
+    return {
+        "Read not permitted": AttErrorCode.READ_NOT_PERMITTED,
+        "Write not permitted": AttErrorCode.WRITE_NOT_PERMITTED,
+    }.get(text)
 
 
 def _translate(
@@ -145,7 +149,7 @@ def _handle(path: str, props: dict) -> int:
     return props.get("Handle") or int(path[-4:], 16)
 
 
-def _advertisement(props: dict) -> Advertisement:
+def _advertisement(path: str, props: dict) -> Advertisement:
     return Advertisement(
         identifier=props["Address"],
         name=props.get("Name"),
@@ -159,6 +163,7 @@ def _advertisement(props: dict) -> Advertisement:
         },
         tx_power=props.get("TxPower"),
         connectable=props.get("Connectable"),
+        native=(path, dict(props)),
     )
 
 
@@ -406,7 +411,7 @@ class BlueZBackend(Backend):
             and "Address" in props
             and not ADVERTISING.isdisjoint(changed)
         ):
-            adv = _advertisement(props)
+            adv = _advertisement(path, props)
             # Other clients' filters widen what BlueZ reports, so filter here too.
             if not self._scan_uuids or not self._scan_uuids.isdisjoint(
                 (*adv.service_uuids, *adv.service_data)
