@@ -6,7 +6,7 @@ import asyncio
 import logging
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable
-from typing import Generic, TypeVar
+from typing import Generic, Self, TypeVar
 
 from .backends import Backend, BackendConnection, default_backend
 from .errors import BluetoothError, DeviceNotFound, NotConnected
@@ -114,7 +114,7 @@ class Central:
         await self.backend.close()
         self._opened = False
 
-    async def __aenter__(self) -> Central:
+    async def __aenter__(self) -> Self:
         await self.open()
         return self
 
@@ -122,7 +122,10 @@ class Central:
         await self.close()
 
     def scan(
-        self, *, service_uuids: Iterable[UUIDLike] = (), timeout: float | None = None,
+        self,
+        *,
+        service_uuids: Iterable[UUIDLike] = (),
+        timeout: float | None = None,
         max_queued: int = 1024,
     ) -> Scanner:
         """Scan for advertisements. Use the result as an async context manager,
@@ -137,16 +140,29 @@ class Central:
         Every advertising packet is reported, so expect repeats. Iteration ends
         when `timeout` passes.
         """
-        return Scanner(self, [normalize_uuid(u) for u in service_uuids], timeout, max_queued)
+        return Scanner(
+            self, [normalize_uuid(u) for u in service_uuids], timeout, max_queued
+        )
 
     async def find(
-        self, *, name: str | None = None, identifier: str | None = None,
+        self,
+        *,
+        name: str | None = None,
+        identifier: str | None = None,
         service_uuid: UUIDLike | None = None,
-        match: Callable[[Advertisement], bool] | None = None, timeout: float | None = 10.0,
+        match: Callable[[Advertisement], bool] | None = None,
+        timeout: float | None = 10.0,
     ) -> Advertisement:
         """Scan until an advertisement matches every criterion given."""
-        if name is None and identifier is None and service_uuid is None and match is None:
-            raise ValueError("Give at least one of name, identifier, service_uuid or match")
+        if (
+            name is None
+            and identifier is None
+            and service_uuid is None
+            and match is None
+        ):
+            raise ValueError(
+                "Give at least one of name, identifier, service_uuid or match"
+            )
         services = [service_uuid] if service_uuid is not None else []
 
         def matches(adv: Advertisement) -> bool:
@@ -160,14 +176,23 @@ class Central:
             async for adv in scanner:
                 if matches(adv):
                     return adv
-        criteria = ", ".join(
-            f"{k}={v!r}" for k, v in
-            {"name": name, "identifier": identifier, "service_uuid": service_uuid}.items()
-            if v is not None
-        ) or "match()"
+        criteria = (
+            ", ".join(
+                f"{k}={v!r}"
+                for k, v in {
+                    "name": name,
+                    "identifier": identifier,
+                    "service_uuid": service_uuid,
+                }.items()
+                if v is not None
+            )
+            or "match()"
+        )
         raise DeviceNotFound(f"Nothing matching {criteria} was seen within {timeout}s")
 
-    async def connect(self, target: Advertisement | str, *, timeout: float | None = 15.0) -> Connection:
+    async def connect(
+        self, target: Advertisement | str, *, timeout: float | None = 15.0
+    ) -> Connection:
         """Connect to a peripheral and discover its services.
 
         `target` is an `Advertisement` or its `identifier`. On Apple platforms
@@ -179,9 +204,13 @@ class Central:
             identifier, name = target, None
         conn = Connection(self, identifier, name)
         try:
-            backend_conn = await asyncio.wait_for(self.backend.connect(identifier, conn._events), timeout)
+            backend_conn = await asyncio.wait_for(
+                self.backend.connect(identifier, conn._events), timeout
+            )
         except TimeoutError:
-            raise TimeoutError(f"Connecting to {identifier} timed out after {timeout}s") from None
+            raise TimeoutError(
+                f"Connecting to {identifier} timed out after {timeout}s"
+            ) from None
         conn._attach(backend_conn)
         if conn.is_connected:
             self._connections.add(conn)
@@ -193,7 +222,9 @@ class Central:
     async def _start_scan(self, scanner: Scanner) -> None:
         await self.open()
         if self._scanner is not None:
-            raise BluetoothError("A scan is already running; only one can run at a time")
+            raise BluetoothError(
+                "A scan is already running; only one can run at a time"
+            )
         self._scanner = scanner
         self.backend.on_advertisement = scanner._mailbox.push
         self.backend.on_scan_error = scanner._fail
@@ -215,7 +246,9 @@ class Central:
 class Scanner:
     """A running scan. See `Central.scan()`."""
 
-    def __init__(self, central: Central, service_uuids, timeout: float | None, max_queued: int):
+    def __init__(
+        self, central: Central, service_uuids, timeout: float | None, max_queued: int
+    ):
         self._central = central
         self.service_uuids = service_uuids
         self.timeout = timeout
@@ -234,7 +267,7 @@ class Scanner:
         self._error = error
         self._mailbox.close()
 
-    async def __aenter__(self) -> Scanner:
+    async def __aenter__(self) -> Self:
         await self._central._start_scan(self)
         self._running = True
         if self.timeout is not None:
@@ -252,7 +285,9 @@ class Scanner:
 
     def __aiter__(self) -> Scanner:
         if not self._running and not self._mailbox.closed:
-            raise RuntimeError("Enter the scan first: 'async with central.scan() as scanner:'")
+            raise RuntimeError(
+                "Enter the scan first: 'async with central.scan() as scanner:'"
+            )
         return self
 
     async def __anext__(self) -> Advertisement:
@@ -330,7 +365,7 @@ class Connection:
     async def wait_disconnected(self) -> None:
         await self._closed.wait()
 
-    async def __aenter__(self) -> Connection:
+    async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(self, *exc_info) -> None:
@@ -345,7 +380,9 @@ class Connection:
     def service(self, uuid: UUIDLike) -> Service:
         return _find(self.services, uuid, "service", "on this peripheral")
 
-    def characteristic(self, uuid: UUIDLike, service: Service | UUIDLike | None = None) -> Characteristic:
+    def characteristic(
+        self, uuid: UUIDLike, service: Service | UUIDLike | None = None
+    ) -> Characteristic:
         if service is not None:
             svc = service if isinstance(service, Service) else self.service(service)
             return svc.characteristic(uuid)
@@ -359,14 +396,22 @@ class Connection:
 
     # GATT operations.
 
-    async def read(self, characteristic: Characteristic | UUIDLike, *, timeout: float | None = 10.0) -> bytes:
+    async def read(
+        self, characteristic: Characteristic | UUIDLike, *, timeout: float | None = 10.0
+    ) -> bytes:
         ch = self._char(characteristic)
         backend = self._require()
-        return await self._run(f"Reading {describe_uuid(ch.uuid)}", backend.read, ch, timeout=timeout)
+        return await self._run(
+            f"Reading {describe_uuid(ch.uuid)}", backend.read, ch, timeout=timeout
+        )
 
     async def write(
-        self, characteristic: Characteristic | UUIDLike, data: bytes | bytearray | memoryview, *,
-        response: bool | None = None, timeout: float | None = 10.0,
+        self,
+        characteristic: Characteristic | UUIDLike,
+        data: bytes | bytearray | memoryview,
+        *,
+        response: bool | None = None,
+        timeout: float | None = 10.0,
     ) -> None:
         """Write a value. `response=None` uses a write request if the
         characteristic supports one, and a write command otherwise."""
@@ -380,36 +425,57 @@ class Connection:
                 response = False
             else:
                 raise BluetoothError(
-                    f"{describe_uuid(ch.uuid)} is not writable ({ch.properties.describe()})"
+                    f"{describe_uuid(ch.uuid)} is not writable "
+                    f"({ch.properties.describe()})"
                 )
         if not response and len(data) > backend.mtu - 3:
             raise ValueError(
-                f"A write without response carries at most {backend.mtu - 3} bytes; got {len(data)}"
+                f"A write without response carries at most {backend.mtu - 3} bytes; "
+                f"got {len(data)}"
             )
-        await self._run(f"Writing {describe_uuid(ch.uuid)}", backend.write, ch, data, response, timeout=timeout)
-
-    async def read_descriptor(self, descriptor: Descriptor, *, timeout: float | None = 10.0) -> bytes:
-        backend = self._require()
-        return await self._run(
-            f"Reading descriptor {describe_uuid(descriptor.uuid)}", backend.read_descriptor, descriptor,
+        await self._run(
+            f"Writing {describe_uuid(ch.uuid)}",
+            backend.write,
+            ch,
+            data,
+            response,
             timeout=timeout,
         )
 
-    async def write_descriptor(self, descriptor: Descriptor, data: bytes, *, timeout: float | None = 10.0) -> None:
+    async def read_descriptor(
+        self, descriptor: Descriptor, *, timeout: float | None = 10.0
+    ) -> bytes:
         backend = self._require()
-        await self._run(
-            f"Writing descriptor {describe_uuid(descriptor.uuid)}", backend.write_descriptor, descriptor,
-            bytes(data), timeout=timeout,
+        return await self._run(
+            f"Reading descriptor {describe_uuid(descriptor.uuid)}",
+            backend.read_descriptor,
+            descriptor,
+            timeout=timeout,
         )
 
-    def subscribe(self, characteristic: Characteristic | UUIDLike, *, max_queued: int = 1024) -> Subscription:
+    async def write_descriptor(
+        self, descriptor: Descriptor, data: bytes, *, timeout: float | None = 10.0
+    ) -> None:
+        backend = self._require()
+        await self._run(
+            f"Writing descriptor {describe_uuid(descriptor.uuid)}",
+            backend.write_descriptor,
+            descriptor,
+            bytes(data),
+            timeout=timeout,
+        )
+
+    def subscribe(
+        self, characteristic: Characteristic | UUIDLike, *, max_queued: int = 1024
+    ) -> Subscription:
         """Receive notifications or indications. Use the result as an async
         context manager; it is an async iterator of `bytes` payloads that ends
         when the connection closes."""
         ch = self._char(characteristic)
         if not ch.properties & (Properties.NOTIFY | Properties.INDICATE):
             raise BluetoothError(
-                f"{describe_uuid(ch.uuid)} cannot notify or indicate ({ch.properties.describe()})"
+                f"{describe_uuid(ch.uuid)} cannot notify or indicate "
+                f"({ch.properties.describe()})"
             )
         return Subscription(self, ch, max_queued)
 
@@ -421,7 +487,10 @@ class Connection:
         try:
             await asyncio.wait_for(self._closed.wait(), timeout)
         except TimeoutError:
-            log.warning("%s did not confirm the disconnection; treating it as closed", self.identifier)
+            log.warning(
+                "%s did not confirm the disconnection; treating it as closed",
+                self.identifier,
+            )
             self._lost(None)
 
     # Internals.
@@ -433,14 +502,22 @@ class Connection:
             raise NotConnected(f"{self.identifier} is disconnected") from self._error
         return self._backend
 
-    async def _run(self, what: str, operation: Callable[..., Awaitable[T]], *args, timeout: float | None) -> T:
+    async def _run(
+        self,
+        what: str,
+        operation: Callable[..., Awaitable[T]],
+        *args,
+        timeout: float | None,
+    ) -> T:
         async with self._lock:
             self._require()
             log.debug("%s on %s", what, self.identifier)
             op = asyncio.ensure_future(operation(*args))
             closed = asyncio.ensure_future(self._closed.wait())
             try:
-                done, _ = await asyncio.wait({op, closed}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await asyncio.wait(
+                    {op, closed}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+                )
             except asyncio.CancelledError:
                 await self._abandon(op)
                 raise
@@ -450,7 +527,9 @@ class Connection:
                 return op.result()
             await self._abandon(op)
             if self._closed.is_set():
-                raise NotConnected(f"{what} failed: {self.identifier} disconnected") from self._error
+                raise NotConnected(
+                    f"{what} failed: {self.identifier} disconnected"
+                ) from self._error
             raise TimeoutError(f"{what} timed out after {timeout}s")
 
     @staticmethod
@@ -469,8 +548,11 @@ class Connection:
         backend = self._require()
         try:
             await self._run(
-                f"Subscribing to {describe_uuid(sub.characteristic.uuid)}", backend.set_notify,
-                sub.characteristic, True, timeout=timeout,
+                f"Subscribing to {describe_uuid(sub.characteristic.uuid)}",
+                backend.set_notify,
+                sub.characteristic,
+                True,
+                timeout=timeout,
             )
         except BaseException:
             subs.remove(sub)
@@ -478,7 +560,9 @@ class Connection:
                 del self._subscribers[sub.characteristic]
             raise
 
-    async def _remove_subscriber(self, sub: Subscription, timeout: float | None) -> None:
+    async def _remove_subscriber(
+        self, sub: Subscription, timeout: float | None
+    ) -> None:
         sub._mailbox.close()
         subs = self._subscribers.get(sub.characteristic, [])
         if sub in subs:
@@ -490,7 +574,10 @@ class Connection:
             try:
                 await self._run(
                     f"Unsubscribing from {describe_uuid(sub.characteristic.uuid)}",
-                    self._require().set_notify, sub.characteristic, False, timeout=timeout,
+                    self._require().set_notify,
+                    sub.characteristic,
+                    False,
+                    timeout=timeout,
                 )
             except (BluetoothError, TimeoutError) as exc:
                 log.debug("Ignoring failure to unsubscribe: %s", exc)
@@ -498,9 +585,17 @@ class Connection:
     def _deliver(self, characteristic: Characteristic, data: bytes) -> None:
         subs = self._subscribers.get(characteristic)
         if not subs:
-            log.debug("Unsolicited notification from %s: %s", describe_uuid(characteristic.uuid), data.hex(" "))
+            log.debug(
+                "Unsolicited notification from %s: %s",
+                describe_uuid(characteristic.uuid),
+                data.hex(" "),
+            )
             return
-        log.debug("Notification from %s: %s", describe_uuid(characteristic.uuid), data.hex(" "))
+        log.debug(
+            "Notification from %s: %s",
+            describe_uuid(characteristic.uuid),
+            data.hex(" "),
+        )
         for sub in subs:
             sub._mailbox.push(data)
 
@@ -522,7 +617,9 @@ class Connection:
 class Subscription:
     """Notifications from one characteristic. See `Connection.subscribe()`."""
 
-    def __init__(self, connection: Connection, characteristic: Characteristic, max_queued: int):
+    def __init__(
+        self, connection: Connection, characteristic: Characteristic, max_queued: int
+    ):
         self.connection = connection
         self.characteristic = characteristic
         self._mailbox: _Mailbox[bytes] = _Mailbox(max_queued)
@@ -532,7 +629,7 @@ class Subscription:
         """Payloads discarded because nobody was reading them fast enough."""
         return self._mailbox.dropped
 
-    async def __aenter__(self) -> Subscription:
+    async def __aenter__(self) -> Self:
         await self.connection._add_subscriber(self, timeout=10.0)
         return self
 
@@ -553,5 +650,7 @@ class Subscription:
         connection has closed and every queued payload has been read."""
         item = await asyncio.wait_for(self._mailbox.get(), timeout)
         if item is _CLOSED:
-            raise NotConnected(f"{self.connection.identifier} disconnected") from self.connection.disconnect_error
+            raise NotConnected(
+                f"{self.connection.identifier} disconnected"
+            ) from self.connection.disconnect_error
         return item

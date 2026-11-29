@@ -32,7 +32,9 @@ class GattError(BluetoothError):
     """The peripheral or the OS stack rejected a GATT operation."""
 
     def __init__(self, message: str, status: int | None = None):
-        super().__init__(message if status is None else f"{message} (status {status:#04x})")
+        super().__init__(
+            message if status is None else f"{message} (status {status:#04x})"
+        )
         self.status = status
 
 

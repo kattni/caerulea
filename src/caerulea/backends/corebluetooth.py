@@ -18,7 +18,16 @@ import logging
 from collections.abc import Callable, Sequence
 from uuid import UUID
 
-from rubicon.objc import NSObject, ObjCClass, ObjCInstance, ns_from_py, objc_const, objc_method, objc_property, py_from_ns
+from rubicon.objc import (
+    NSObject,
+    ObjCClass,
+    ObjCInstance,
+    ns_from_py,
+    objc_const,
+    objc_method,
+    objc_property,
+    py_from_ns,
+)
 from rubicon.objc.runtime import load_library, objc_id
 
 from ..errors import (
@@ -46,13 +55,19 @@ CBCentralManager = ObjCClass("CBCentralManager")
 NSUUID = ObjCClass("NSUUID")
 
 ADV_LOCAL_NAME = objc_const(_corebluetooth, "CBAdvertisementDataLocalNameKey")
-ADV_MANUFACTURER_DATA = objc_const(_corebluetooth, "CBAdvertisementDataManufacturerDataKey")
+ADV_MANUFACTURER_DATA = objc_const(
+    _corebluetooth, "CBAdvertisementDataManufacturerDataKey"
+)
 ADV_SERVICE_UUIDS = objc_const(_corebluetooth, "CBAdvertisementDataServiceUUIDsKey")
-ADV_OVERFLOW_UUIDS = objc_const(_corebluetooth, "CBAdvertisementDataOverflowServiceUUIDsKey")
+ADV_OVERFLOW_UUIDS = objc_const(
+    _corebluetooth, "CBAdvertisementDataOverflowServiceUUIDsKey"
+)
 ADV_SERVICE_DATA = objc_const(_corebluetooth, "CBAdvertisementDataServiceDataKey")
 ADV_TX_POWER = objc_const(_corebluetooth, "CBAdvertisementDataTxPowerLevelKey")
 ADV_CONNECTABLE = objc_const(_corebluetooth, "CBAdvertisementDataIsConnectable")
-SCAN_ALLOW_DUPLICATES = objc_const(_corebluetooth, "CBCentralManagerScanOptionAllowDuplicatesKey")
+SCAN_ALLOW_DUPLICATES = objc_const(
+    _corebluetooth, "CBCentralManagerScanOptionAllowDuplicatesKey"
+)
 
 # CBManagerState
 UNKNOWN, RESETTING, UNSUPPORTED, UNAUTHORIZED, POWERED_OFF, POWERED_ON = range(6)
@@ -147,7 +162,9 @@ class CaeruleaCentralDelegate(NSObject):
             backend.post(backend._state_changed, int(central.state))
 
     @objc_method
-    def centralManager_didDiscoverPeripheral_advertisementData_RSSI_(self, central, peripheral, data, rssi) -> None:
+    def centralManager_didDiscoverPeripheral_advertisementData_RSSI_(
+        self, central, peripheral, data, rssi
+    ) -> None:
         if (backend := self.backend) is None:
             return
         try:
@@ -163,21 +180,35 @@ class CaeruleaCentralDelegate(NSObject):
             backend.post(backend._connected, _identifier(peripheral))
 
     @objc_method
-    def centralManager_didFailToConnectPeripheral_error_(self, central, peripheral, error) -> None:
+    def centralManager_didFailToConnectPeripheral_error_(
+        self, central, peripheral, error
+    ) -> None:
         if (backend := self.backend) is not None:
-            backend.post(backend._connect_failed, _identifier(peripheral), _error_info(error))
+            backend.post(
+                backend._connect_failed, _identifier(peripheral), _error_info(error)
+            )
 
     @objc_method
-    def centralManager_didDisconnectPeripheral_error_(self, central, peripheral, error) -> None:
+    def centralManager_didDisconnectPeripheral_error_(
+        self, central, peripheral, error
+    ) -> None:
         if (backend := self.backend) is not None:
-            backend.post(backend._disconnected, _identifier(peripheral), _error_info(error))
+            backend.post(
+                backend._disconnected, _identifier(peripheral), _error_info(error)
+            )
 
 
 def _report(delegate, kind: str, obj, error, value=None) -> None:
     """Post an operation's completion to the loop. A module-level function
     because rubicon only exposes `@objc_method`s on Objective-C subclasses."""
     if (conn := delegate.connection) is not None:
-        conn.backend.post(conn._done, kind, None if obj is None else _key(obj), _error_info(error), value)
+        conn.backend.post(
+            conn._done,
+            kind,
+            None if obj is None else _key(obj),
+            _error_info(error),
+            value,
+        )
 
 
 class CaeruleaPeripheralDelegate(NSObject):
@@ -188,34 +219,52 @@ class CaeruleaPeripheralDelegate(NSObject):
         _report(self, "services", None, error)
 
     @objc_method
-    def peripheral_didDiscoverCharacteristicsForService_error_(self, peripheral, service, error) -> None:
+    def peripheral_didDiscoverCharacteristicsForService_error_(
+        self, peripheral, service, error
+    ) -> None:
         _report(self, "characteristics", service, error)
 
     @objc_method
-    def peripheral_didDiscoverDescriptorsForCharacteristic_error_(self, peripheral, characteristic, error) -> None:
+    def peripheral_didDiscoverDescriptorsForCharacteristic_error_(
+        self, peripheral, characteristic, error
+    ) -> None:
         _report(self, "descriptors", characteristic, error)
 
     @objc_method
-    def peripheral_didUpdateValueForCharacteristic_error_(self, peripheral, characteristic, error) -> None:
+    def peripheral_didUpdateValueForCharacteristic_error_(
+        self, peripheral, characteristic, error
+    ) -> None:
         if (conn := self.connection) is not None:
             value = characteristic.value
             data = py_from_ns(value) if value is not None else b""
-            conn.backend.post(conn._value_updated, _key(characteristic), data, _error_info(error))
+            conn.backend.post(
+                conn._value_updated, _key(characteristic), data, _error_info(error)
+            )
 
     @objc_method
-    def peripheral_didWriteValueForCharacteristic_error_(self, peripheral, characteristic, error) -> None:
+    def peripheral_didWriteValueForCharacteristic_error_(
+        self, peripheral, characteristic, error
+    ) -> None:
         _report(self, "write", characteristic, error)
 
     @objc_method
-    def peripheral_didUpdateNotificationStateForCharacteristic_error_(self, peripheral, characteristic, error) -> None:
+    def peripheral_didUpdateNotificationStateForCharacteristic_error_(
+        self, peripheral, characteristic, error
+    ) -> None:
         _report(self, "notify", characteristic, error)
 
     @objc_method
-    def peripheral_didUpdateValueForDescriptor_error_(self, peripheral, descriptor, error) -> None:
-        _report(self, "read_descriptor", descriptor, error, _descriptor_bytes(descriptor))
+    def peripheral_didUpdateValueForDescriptor_error_(
+        self, peripheral, descriptor, error
+    ) -> None:
+        _report(
+            self, "read_descriptor", descriptor, error, _descriptor_bytes(descriptor)
+        )
 
     @objc_method
-    def peripheral_didWriteValueForDescriptor_error_(self, peripheral, descriptor, error) -> None:
+    def peripheral_didWriteValueForDescriptor_error_(
+        self, peripheral, descriptor, error
+    ) -> None:
         _report(self, "write_descriptor", descriptor, error)
 
     @objc_method
@@ -225,7 +274,9 @@ class CaeruleaPeripheralDelegate(NSObject):
 
     @objc_method
     def peripheral_didModifyServices_(self, peripheral, invalidated) -> None:
-        log.warning("%s changed its services; reconnect to see them", _identifier(peripheral))
+        log.warning(
+            "%s changed its services; reconnect to see them", _identifier(peripheral)
+        )
 
 
 class CoreBluetoothBackend(Backend):
@@ -243,11 +294,15 @@ class CoreBluetoothBackend(Backend):
 
     async def open(self) -> None:
         self._state_event = asyncio.Event()
-        queue = ObjCInstance(objc_id(_dispatch_queue_create(b"org.beeware.caerulea", None)))
+        queue = ObjCInstance(
+            objc_id(_dispatch_queue_create(b"org.beeware.caerulea", None))
+        )
         self._delegate = CaeruleaCentralDelegate.alloc().init()
         self._delegate.backend = self
         # Creating the manager is what makes macOS ask the user for permission.
-        self._manager = CBCentralManager.alloc().initWithDelegate(self._delegate, queue=queue, options=None)
+        self._manager = CBCentralManager.alloc().initWithDelegate(
+            self._delegate, queue=queue, options=None
+        )
         while self._state in (UNKNOWN, RESETTING):
             self._state_event.clear()
             await self._state_event.wait()
@@ -267,13 +322,15 @@ class CoreBluetoothBackend(Backend):
             return
         if state == UNAUTHORIZED:
             raise PermissionDenied(
-                "This app isn't allowed to use Bluetooth. Allow it in System Settings → "
-                "Privacy & Security → Bluetooth."
+                "This app isn't allowed to use Bluetooth. Allow it in System "
+                "Settings → Privacy & Security → Bluetooth."
             )
         if state == POWERED_OFF:
             raise AdapterUnavailable("Bluetooth is turned off")
         if state == UNSUPPORTED:
-            raise AdapterUnavailable("This computer doesn't support Bluetooth Low Energy")
+            raise AdapterUnavailable(
+                "This computer doesn't support Bluetooth Low Energy"
+            )
         raise AdapterUnavailable(f"Bluetooth isn't ready (CBManagerState {state})")
 
     # Called on the loop by the central delegate.
@@ -284,7 +341,9 @@ class CoreBluetoothBackend(Backend):
         if self._state_event is not None:
             self._state_event.set()
         if state != POWERED_ON:
-            reason = AdapterUnavailable(f"Bluetooth became unavailable (CBManagerState {state})")
+            reason = AdapterUnavailable(
+                f"Bluetooth became unavailable (CBManagerState {state})"
+            )
             for waiter in self._connecting.values():
                 if not waiter.done():
                     waiter.set_exception(reason)
@@ -303,12 +362,18 @@ class CoreBluetoothBackend(Backend):
     def _connect_failed(self, identifier: str, info: ErrorInfo | None) -> None:
         if (waiter := self._connecting.get(identifier)) and not waiter.done():
             message = info[2] if info else "no reason given"
-            waiter.set_exception(ConnectionFailed(f"Couldn't connect to {identifier}: {message}"))
+            waiter.set_exception(
+                ConnectionFailed(f"Couldn't connect to {identifier}: {message}")
+            )
 
     def _disconnected(self, identifier: str, info: ErrorInfo | None) -> None:
-        reason = ConnectionFailed(f"{identifier} disconnected: {info[2]}") if info else None
+        reason = (
+            ConnectionFailed(f"{identifier} disconnected: {info[2]}") if info else None
+        )
         if (waiter := self._connecting.get(identifier)) and not waiter.done():
-            waiter.set_exception(reason or ConnectionFailed(f"{identifier} disconnected"))
+            waiter.set_exception(
+                reason or ConnectionFailed(f"{identifier} disconnected")
+            )
         if (conn := self._connections.pop(identifier, None)) is not None:
             conn._lost(reason)
 
@@ -332,15 +397,21 @@ class CoreBluetoothBackend(Backend):
         nsuuid = NSUUID.alloc().initWithUUIDString(identifier)
         if nsuuid is None:
             return None
-        for peripheral in self._manager.retrievePeripheralsWithIdentifiers(ns_from_py([nsuuid])):
+        for peripheral in self._manager.retrievePeripheralsWithIdentifiers(
+            ns_from_py([nsuuid])
+        ):
             return peripheral
         return None
 
-    async def connect(self, identifier: str, events: ConnectionEvents) -> BackendConnection:
+    async def connect(
+        self, identifier: str, events: ConnectionEvents
+    ) -> BackendConnection:
         self._check_state()
         peripheral = self._peripherals.get(identifier) or self._retrieve(identifier)
         if peripheral is None:
-            raise DeviceNotFound(f"{identifier} hasn't been seen by this computer; scan for it first")
+            raise DeviceNotFound(
+                f"{identifier} hasn't been seen by this computer; scan for it first"
+            )
         if identifier in self._connecting or identifier in self._connections:
             raise ConnectionFailed(f"Already connected or connecting to {identifier}")
         conn = _Connection(self, peripheral, identifier, events)
@@ -362,7 +433,13 @@ class CoreBluetoothBackend(Backend):
 
 
 class _Connection(BackendConnection):
-    def __init__(self, backend: CoreBluetoothBackend, peripheral, identifier: str, events: ConnectionEvents):
+    def __init__(
+        self,
+        backend: CoreBluetoothBackend,
+        peripheral,
+        identifier: str,
+        events: ConnectionEvents,
+    ):
         self.backend = backend
         self.peripheral = peripheral
         self.identifier = identifier
@@ -440,11 +517,28 @@ class _Connection(BackendConnection):
         services = []
         for s in p.services or []:
             svc = Service(_uuid(s.UUID), next(handles), bool(s.isPrimary), native=s)
-            await self._wait("characteristics", s, lambda s=s: p.discoverCharacteristics(None, forService=s))
+            await self._wait(
+                "characteristics",
+                s,
+                lambda s=s: p.discoverCharacteristics(None, forService=s),
+            )
             for c in s.characteristics or []:
-                ch = Characteristic(_uuid(c.UUID), next(handles), Properties(int(c.properties) & 0xFF), svc, native=c)
-                await self._wait("descriptors", c, lambda c=c: p.discoverDescriptorsForCharacteristic(c))
-                ch.descriptors = [Descriptor(_uuid(d.UUID), next(handles), ch, native=d) for d in c.descriptors or []]
+                ch = Characteristic(
+                    _uuid(c.UUID),
+                    next(handles),
+                    Properties(int(c.properties) & 0xFF),
+                    svc,
+                    native=c,
+                )
+                await self._wait(
+                    "descriptors",
+                    c,
+                    lambda c=c: p.discoverDescriptorsForCharacteristic(c),
+                )
+                ch.descriptors = [
+                    Descriptor(_uuid(d.UUID), next(handles), ch, native=d)
+                    for d in c.descriptors or []
+                ]
                 svc.characteristics.append(ch)
                 self._characteristics[_key(c)] = ch
             services.append(svc)
@@ -455,13 +549,23 @@ class _Connection(BackendConnection):
 
     async def read(self, characteristic: Characteristic) -> bytes:
         c = characteristic.native
-        return await self._wait("read", c, lambda: self.peripheral.readValueForCharacteristic(c))
+        return await self._wait(
+            "read", c, lambda: self.peripheral.readValueForCharacteristic(c)
+        )
 
-    async def write(self, characteristic: Characteristic, data: bytes, with_response: bool) -> None:
+    async def write(
+        self, characteristic: Characteristic, data: bytes, with_response: bool
+    ) -> None:
         c = characteristic.native
         value = ns_from_py(data)
         if with_response:
-            await self._wait("write", c, lambda: self.peripheral.writeValue(value, forCharacteristic=c, type=WITH_RESPONSE))
+            await self._wait(
+                "write",
+                c,
+                lambda: self.peripheral.writeValue(
+                    value, forCharacteristic=c, type=WITH_RESPONSE
+                ),
+            )
             return
         while not self.peripheral.canSendWriteWithoutResponse:
             self._ready_to_send.clear()
@@ -470,20 +574,31 @@ class _Connection(BackendConnection):
 
     async def read_descriptor(self, descriptor: Descriptor) -> bytes:
         d = descriptor.native
-        return await self._wait("read_descriptor", d, lambda: self.peripheral.readValueForDescriptor(d))
+        return await self._wait(
+            "read_descriptor", d, lambda: self.peripheral.readValueForDescriptor(d)
+        )
 
     async def write_descriptor(self, descriptor: Descriptor, data: bytes) -> None:
         if descriptor.uuid == CCCD:
             raise BluetoothError(
-                f"CoreBluetooth won't write {describe_uuid(CCCD)} directly; use Connection.subscribe()"
+                f"CoreBluetooth won't write {describe_uuid(CCCD)} directly; "
+                "use Connection.subscribe()"
             )
         d = descriptor.native
         value = ns_from_py(data)
-        await self._wait("write_descriptor", d, lambda: self.peripheral.writeValue(value, forDescriptor=d))
+        await self._wait(
+            "write_descriptor",
+            d,
+            lambda: self.peripheral.writeValue(value, forDescriptor=d),
+        )
 
     async def set_notify(self, characteristic: Characteristic, enabled: bool) -> None:
         c = characteristic.native
-        await self._wait("notify", c, lambda: self.peripheral.setNotifyValue(enabled, forCharacteristic=c))
+        await self._wait(
+            "notify",
+            c,
+            lambda: self.peripheral.setNotifyValue(enabled, forCharacteristic=c),
+        )
 
     async def disconnect(self) -> None:
         if self.backend._manager is not None:

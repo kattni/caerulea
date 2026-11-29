@@ -24,7 +24,13 @@ import itertools
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from uuid import UUID
 
-from ..errors import AdapterUnavailable, ConnectionFailed, DeviceNotFound, GattError, PermissionDenied
+from ..errors import (
+    AdapterUnavailable,
+    ConnectionFailed,
+    DeviceNotFound,
+    GattError,
+    PermissionDenied,
+)
 from ..model import Advertisement, Characteristic, Descriptor, Properties, Service
 from ..uuids import CCCD, UUIDLike, normalize_uuid
 from .base import Backend, BackendConnection, ConnectionEvents
@@ -38,7 +44,11 @@ class FakeDescriptor:
 
 class FakeCharacteristic:
     def __init__(
-        self, uuid: UUIDLike, properties: Properties, value: bytes = b"", *,
+        self,
+        uuid: UUIDLike,
+        properties: Properties,
+        value: bytes = b"",
+        *,
         on_read: Callable[[], bytes] | None = None,
         on_write: Callable[[bytes], None] | None = None,
         descriptors: Mapping[UUIDLike, bytes] | None = None,
@@ -51,7 +61,9 @@ class FakeCharacteristic:
         #: to answer, as a command/response protocol would.
         self.on_write = on_write
         self.writes: list[bytes] = []
-        self.descriptors = [FakeDescriptor(u, v) for u, v in (descriptors or {}).items()]
+        self.descriptors = [
+            FakeDescriptor(u, v) for u, v in (descriptors or {}).items()
+        ]
         if self.properties & (Properties.NOTIFY | Properties.INDICATE) and not any(
             d.uuid == CCCD for d in self.descriptors
         ):
@@ -64,7 +76,9 @@ class FakeService:
         self.primary = primary
         self.characteristics: list[FakeCharacteristic] = []
 
-    def add_characteristic(self, uuid: UUIDLike, properties: Properties, value: bytes = b"", **kwargs) -> FakeCharacteristic:
+    def add_characteristic(
+        self, uuid: UUIDLike, properties: Properties, value: bytes = b"", **kwargs
+    ) -> FakeCharacteristic:
         ch = FakeCharacteristic(uuid, properties, value, **kwargs)
         self.characteristics.append(ch)
         return ch
@@ -72,17 +86,26 @@ class FakeService:
 
 class FakePeripheral:
     def __init__(
-        self, identifier: str, name: str | None = None, *, rssi: int = -60,
-        service_uuids: Iterable[UUIDLike] = (), manufacturer_data: Mapping[int, bytes] | None = None,
-        service_data: Mapping[UUIDLike, bytes] | None = None, connectable: bool = True,
-        advertise_interval: float = 0.02, mtu: int = 23,
+        self,
+        identifier: str,
+        name: str | None = None,
+        *,
+        rssi: int = -60,
+        service_uuids: Iterable[UUIDLike] = (),
+        manufacturer_data: Mapping[int, bytes] | None = None,
+        service_data: Mapping[UUIDLike, bytes] | None = None,
+        connectable: bool = True,
+        advertise_interval: float = 0.02,
+        mtu: int = 23,
     ):
         self.identifier = identifier
         self.name = name
         self.rssi = rssi
         self.service_uuids = tuple(normalize_uuid(u) for u in service_uuids)
         self.manufacturer_data = dict(manufacturer_data or {})
-        self.service_data = {normalize_uuid(k): bytes(v) for k, v in (service_data or {}).items()}
+        self.service_data = {
+            normalize_uuid(k): bytes(v) for k, v in (service_data or {}).items()
+        }
         self.connectable = connectable
         self.advertise_interval = advertise_interval
         self.mtu = mtu
@@ -102,18 +125,30 @@ class FakePeripheral:
 
     def characteristic(self, uuid: UUIDLike) -> FakeCharacteristic:
         wanted = normalize_uuid(uuid)
-        return next(c for s in self.services for c in s.characteristics if c.uuid == wanted)
+        return next(
+            c for s in self.services for c in s.characteristics if c.uuid == wanted
+        )
 
     def advertisement(self) -> Advertisement:
         return Advertisement(
-            identifier=self.identifier, name=self.name, rssi=self.rssi,
-            service_uuids=self.service_uuids, manufacturer_data=dict(self.manufacturer_data),
-            service_data=dict(self.service_data), connectable=self.connectable,
+            identifier=self.identifier,
+            name=self.name,
+            rssi=self.rssi,
+            service_uuids=self.service_uuids,
+            manufacturer_data=dict(self.manufacturer_data),
+            service_data=dict(self.service_data),
+            connectable=self.connectable,
         )
 
-    def notify(self, characteristic: FakeCharacteristic | UUIDLike, data: bytes) -> None:
+    def notify(
+        self, characteristic: FakeCharacteristic | UUIDLike, data: bytes
+    ) -> None:
         """Send a notification to every connection subscribed to it."""
-        fc = characteristic if isinstance(characteristic, FakeCharacteristic) else self.characteristic(characteristic)
+        fc = (
+            characteristic
+            if isinstance(characteristic, FakeCharacteristic)
+            else self.characteristic(characteristic)
+        )
         for conn in self._connections:
             conn._notify(fc, bytes(data))
 
@@ -128,8 +163,12 @@ class FakeBackend(Backend):
     name = "fake"
 
     def __init__(
-        self, peripherals: Iterable[FakePeripheral] = (), *, latency: float = 0.0,
-        unavailable: str | None = None, permission_denied: bool = False,
+        self,
+        peripherals: Iterable[FakePeripheral] = (),
+        *,
+        latency: float = 0.0,
+        unavailable: str | None = None,
+        permission_denied: bool = False,
     ):
         super().__init__()
         self.peripherals = list(peripherals)
@@ -148,7 +187,9 @@ class FakeBackend(Backend):
 
     async def start_scan(self, service_uuids: Sequence[UUID]) -> None:
         self.scanning = True
-        self._scan_task = asyncio.get_running_loop().create_task(self._advertise(set(service_uuids)))
+        self._scan_task = asyncio.get_running_loop().create_task(
+            self._advertise(set(service_uuids))
+        )
 
     async def stop_scan(self) -> None:
         self.scanning = False
@@ -166,8 +207,13 @@ class FakeBackend(Backend):
                     self.post(self.emit_advertisement, p.advertisement())
             await asyncio.sleep(interval)
 
-    async def connect(self, identifier: str, events: ConnectionEvents) -> BackendConnection:
-        peripheral = next((p for p in self.peripherals if p.identifier.lower() == identifier.lower()), None)
+    async def connect(
+        self, identifier: str, events: ConnectionEvents
+    ) -> BackendConnection:
+        peripheral = next(
+            (p for p in self.peripherals if p.identifier.lower() == identifier.lower()),
+            None,
+        )
         if peripheral is None:
             raise DeviceNotFound(f"No fake peripheral {identifier}")
         await asyncio.sleep(self.latency)
@@ -179,7 +225,9 @@ class FakeBackend(Backend):
 
 
 class _FakeConnection(BackendConnection):
-    def __init__(self, backend: FakeBackend, peripheral: FakePeripheral, events: ConnectionEvents):
+    def __init__(
+        self, backend: FakeBackend, peripheral: FakePeripheral, events: ConnectionEvents
+    ):
         self._backend = backend
         self._peripheral = peripheral
         self._events = events
@@ -192,8 +240,13 @@ class _FakeConnection(BackendConnection):
         for fs in peripheral.services:
             svc = Service(fs.uuid, next(handles), fs.primary, native=fs)
             for fc in fs.characteristics:
-                ch = Characteristic(fc.uuid, next(handles), fc.properties, svc, native=fc)
-                ch.descriptors = [Descriptor(fd.uuid, next(handles), ch, native=fd) for fd in fc.descriptors]
+                ch = Characteristic(
+                    fc.uuid, next(handles), fc.properties, svc, native=fc
+                )
+                ch.descriptors = [
+                    Descriptor(fd.uuid, next(handles), ch, native=fd)
+                    for fd in fc.descriptors
+                ]
                 svc.characteristics.append(ch)
                 self._model[fc] = ch
             self.services.append(svc)
@@ -201,7 +254,9 @@ class _FakeConnection(BackendConnection):
     @contextlib.asynccontextmanager
     async def _gatt(self):
         if self._busy:
-            raise GattError("GATT busy: an operation started before the previous one finished")
+            raise GattError(
+                "GATT busy: an operation started before the previous one finished"
+            )
         if self not in self._peripheral._connections:
             raise GattError("Not connected")
         self._busy = True
@@ -218,9 +273,13 @@ class _FakeConnection(BackendConnection):
                 raise GattError("Read not permitted", 0x02)
             return fc.on_read() if fc.on_read else fc.value
 
-    async def write(self, characteristic: Characteristic, data: bytes, with_response: bool) -> None:
+    async def write(
+        self, characteristic: Characteristic, data: bytes, with_response: bool
+    ) -> None:
         fc: FakeCharacteristic = characteristic.native
-        needed = Properties.WRITE if with_response else Properties.WRITE_WITHOUT_RESPONSE
+        needed = (
+            Properties.WRITE if with_response else Properties.WRITE_WITHOUT_RESPONSE
+        )
         async with self._gatt():
             if needed not in fc.properties:
                 raise GattError("Write not permitted", 0x03)
@@ -245,7 +304,11 @@ class _FakeConnection(BackendConnection):
             else:
                 self._notifying.discard(fc)
             use_indicate = Properties.NOTIFY not in fc.properties
-            cccd = b"\x00\x00" if not enabled else (b"\x02\x00" if use_indicate else b"\x01\x00")
+            cccd = (
+                b"\x00\x00"
+                if not enabled
+                else (b"\x02\x00" if use_indicate else b"\x01\x00")
+            )
             for fd in fc.descriptors:
                 if fd.uuid == CCCD:
                     fd.value = cccd

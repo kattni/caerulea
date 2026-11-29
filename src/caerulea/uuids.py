@@ -28,8 +28,7 @@ def normalize_uuid(value: UUIDLike) -> uuid.UUID:
         return uuid.UUID(int=(value << 96) | BASE_UUID.int)
     if isinstance(value, str):
         text = value.strip().lower()
-        if text.startswith("0x"):
-            text = text[2:]
+        text = text.removeprefix("0x")
         if len(text) in (4, 8):
             try:
                 return normalize_uuid(int(text, 16))
