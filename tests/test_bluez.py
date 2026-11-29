@@ -16,7 +16,13 @@ pytest.importorskip("dbus_fast")
 from dbus_fast import Message, Variant, unpack_variants
 from dbus_fast._private.unmarshaller import Unmarshaller
 
-from caerulea import Central, ConnectionFailed, Properties, normalize_uuid
+from caerulea import (
+    Central,
+    ConnectionFailed,
+    DeviceNotFound,
+    Properties,
+    normalize_uuid,
+)
 from caerulea.backends import bluez
 
 ADDRESS = "AA:BB:CC:DD:EE:FF"
@@ -48,6 +54,7 @@ class FakeBlueZ:
         self.monitors = []
         self.exported = {}
         self.values = {RX: b"\x00", TX: b""}
+        self.cached = {}  # Each Value property: the last value read or notified.
         #: bluetoothd's ends of AcquireNotify sockets, by characteristic path.
         self.notify_sockets = {}
         self.device = {
@@ -164,6 +171,7 @@ class FakeBlueZ:
         )
 
     def notify(self, path, value):
+        self.cached[path] = value
         self.changed(path, bluez.GATT_CHARACTERISTIC, Value=Variant("ay", value))
 
     def drop(
@@ -182,6 +190,9 @@ class FakeBlueZ:
 
     def do_AddMatch(self, msg):
         pass
+
+    def do_Get(self, msg):
+        return "v", [Variant("ay", self.cached.get(msg.path, b""))]
 
     def do_GetManagedObjects(self, msg):
         return "a{oa{sa{sv}}}", [self.objects]
@@ -297,6 +308,39 @@ async def test_scan_connect_notify_read_disconnect(fake):
         await conn.disconnect()
         assert not conn.is_connected
         assert conn.disconnect_error is None
+
+
+async def test_connect_scans_for_an_unknown_address(fake):
+    async with Central(bluez.BlueZBackend()) as central:
+        with pytest.raises(DeviceNotFound):
+            await central.connect("not an address", timeout=1)
+        assert DEV not in fake.objects  # It didn't scan.
+        conn = await central.connect(ADDRESS, timeout=1)
+        assert conn.is_connected
+        assert conn.name == "TW_WANDBLUE"
+
+
+async def test_connected_peripherals(fake):
+    fake.device.update(
+        Connected=Variant("b", True),
+        ServicesResolved=Variant("b", True),
+        UUIDs=Variant("as", ["00001801-0000-1000-8000-00805f9b34fb", NUS_UUID]),
+    )
+    fake.objects[DEV] = {bluez.DEVICE: fake.device}
+    async with Central(bluez.BlueZBackend()) as central:
+        [adv] = await central.connected_peripherals()
+        assert (adv.identifier, adv.name) == (ADDRESS, "TW_WANDBLUE")
+        assert await central.connected_peripherals(service_uuids=[0x180F]) == []
+
+
+async def test_cached_read(fake):
+    async with Central(bluez.BlueZBackend()) as central:
+        conn = await central.connect(await central.find(name="TW_WANDBLUE", timeout=1))
+        # BlueZ has no copy yet, so this reads from the peripheral.
+        assert await conn.read(RX_UUID, cached=True) == b"\x00"
+        fake.values[RX] = b"\x01"
+        assert await conn.read(RX_UUID, cached=True) == b"\x00"
+        assert await conn.read(RX_UUID) == b"\x01"
 
 
 async def test_peripheral_disconnects(fake):

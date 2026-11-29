@@ -10,7 +10,7 @@ import uuid
 
 import pytest
 
-from caerulea import Central, Properties
+from caerulea import Central, Properties, normalize_uuid
 from caerulea.uuids import CCCD
 
 SERVICE = uuid.UUID("6e400001-b5a3-f393-e0a9-e50e24dcca9e")
@@ -187,6 +187,9 @@ class Device(WinRTObject):
     def get_gatt_services_async(self, mode):
         return Op(ok(services=self.services))
 
+    def get_gatt_services_for_uuid_async(self, uuid, mode):
+        return Op(ok(services=[s for s in self.services if s.uuid == uuid]))
+
     def close(self):
         self.closed = True
 
@@ -203,11 +206,19 @@ def winrt(monkeypatch):
         "winrt.windows": {},
         "winrt.windows.devices": {},
         "winrt.windows.storage": {},
+        "winrt.system": {"unbox_string": str},
         "winrt.windows.devices.bluetooth": {
             "BluetoothAdapter": ns(get_default_async=lambda: Op(adapter)),
+            "BluetoothAddressType": enum.IntEnum(
+                "BluetoothAddressType", {"PUBLIC": 0, "RANDOM": 1, "UNSPECIFIED": 2}
+            ),
             "BluetoothCacheMode": enum.IntEnum(
                 "BluetoothCacheMode", {"CACHED": 0, "UNCACHED": 1}
             ),
+            "BluetoothConnectionStatus": enum.IntEnum(
+                "BluetoothConnectionStatus", {"DISCONNECTED": 0, "CONNECTED": 1}
+            ),
+            "BluetoothDeviceId": None,
             "BluetoothLEDevice": ns(
                 from_bluetooth_address_async=lambda address: Op(DEVICES.get(address))
             ),
@@ -219,6 +230,7 @@ def winrt(monkeypatch):
         "winrt.windows.devices.bluetooth.genericattributeprofile": {
             "GattClientCharacteristicConfigurationDescriptorValue": CCCDValue,
             "GattCommunicationStatus": CommunicationStatus,
+            "GattDeviceService": None,
             "GattSession": ns(
                 from_device_id_async=lambda device_id: Op(DEVICES[device_id].session)
             ),
@@ -355,3 +367,38 @@ async def test_pair_and_unpair(winrt):
         assert not device.pairing.is_paired
         assert device.closed
         assert conn.disconnect_error is None
+
+
+async def test_connect_discovers_only_the_services_asked_for(winrt):
+    Device(
+        ADDRESS,
+        [
+            ns(
+                uuid=uuid,
+                attribute_handle=handle,
+                get_characteristics_async=lambda mode: Op(ok(characteristics=[])),
+                close=lambda: None,
+            )
+            for uuid, handle in ((normalize_uuid(0x180F), 1), (SERVICE, 10))
+        ],
+    )
+    async with Central(winrt.WinRTBackend()) as central:
+        conn = await central.connect("AA:BB:CC:DD:EE:FF", services=[SERVICE])
+        assert [s.uuid for s in conn.services] == [SERVICE]
+
+
+async def test_cached_services_and_address_type(winrt, monkeypatch):
+    device, requests, modes = Device(ADDRESS, []), [], []
+    device.get_gatt_services_async = lambda mode: (
+        modes.append(mode) or Op(ok(services=[]))
+    )
+    monkeypatch.setattr(
+        winrt.BluetoothLEDevice,
+        "from_bluetooth_address_async",
+        lambda *args: requests.append(args) or Op(device),
+    )
+    backend = winrt.WinRTBackend(cached_services=True, address_type="random")
+    async with Central(backend) as central:
+        await central.connect("AA:BB:CC:DD:EE:FF")
+    assert requests == [(ADDRESS, winrt.BluetoothAddressType.RANDOM)]
+    assert modes == [winrt.BluetoothCacheMode.CACHED]

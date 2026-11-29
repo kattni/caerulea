@@ -30,6 +30,7 @@ from android.bluetooth import (
     BluetoothDevice,
     BluetoothGattService,
     BluetoothManager,
+    BluetoothProfile,
 )
 from android.bluetooth.le import ScanFilter, ScanSettings
 from android.content import Context, IntentFilter
@@ -50,7 +51,7 @@ from ..errors import (
     PermissionDenied,
 )
 from ..model import Advertisement, Characteristic, Descriptor, Properties, Service
-from ..uuids import CCCD, normalize_uuid
+from ..uuids import CCCD, GENERIC_ATTRIBUTE, normalize_uuid
 from .base import Backend, BackendConnection, ConnectionEvents
 
 log = logging.getLogger("caerulea.android")
@@ -63,6 +64,8 @@ STATE_DISCONNECTED, STATE_CONNECTED = 0, 2
 BOND_NONE, BOND_BONDING, BOND_BONDED = 10, 11, 12
 WRITE_TYPE_NO_RESPONSE, WRITE_TYPE_DEFAULT = 1, 2
 NO_TX_POWER = -2147483648  # ScanRecord's Integer.MIN_VALUE for "absent".
+#: Seconds `connected_peripherals()` spends looking up one peripheral's services.
+SERVICE_LOOKUP_TIMEOUT = 10.0
 
 DISCONNECT_REASONS = {
     8: "the connection timed out",
@@ -101,6 +104,23 @@ def _items(collection) -> list:
     """The elements of a java.util.Collection (or null). Chaquopy doesn't make
     Java collections iterable, but it does make Java arrays iterable."""
     return [] if collection is None else list(collection.toArray())
+
+
+def _cached_uuids(device) -> set[UUID]:
+    """The service UUIDs Android has cached for a `BluetoothDevice`, which it
+    only does for a few well-known profiles."""
+    uuids = device.getUuids()
+    return set() if uuids is None else {_uuid(p.getUuid()) for p in uuids}
+
+
+class _NoEvents:
+    """`ConnectionEvents` for a connection nobody listens to."""
+
+    def notification(self, characteristic: Characteristic, data: bytes) -> None:
+        pass
+
+    def disconnected(self, error: BaseException | None) -> None:
+        pass
 
 
 def _required_permissions() -> list[str]:
@@ -223,6 +243,7 @@ class AndroidBackend(Backend):
         super().__init__()
         self._context = context
         self._request_permissions = request_permissions
+        self._manager = None
         self._adapter = None
         self._scanner = None
         self._scan_callback = None
@@ -251,6 +272,7 @@ class AndroidBackend(Backend):
             raise AdapterUnavailable("This device has no Bluetooth adapter")
         if not adapter.isEnabled():
             raise AdapterUnavailable("Bluetooth is turned off")
+        self._manager = manager
         self._adapter = adapter
 
     async def _ensure_permissions(self) -> None:
@@ -333,15 +355,59 @@ class AndroidBackend(Backend):
 
     # Connecting.
 
+    async def connected_peripherals(
+        self, service_uuids: Sequence[UUID]
+    ) -> list[Advertisement]:
+        if not self._adapter.isEnabled():
+            raise AdapterUnavailable("Bluetooth is turned off")
+        wanted = set(service_uuids)
+        found = []
+        for device in _items(self._manager.getConnectedDevices(BluetoothProfile.GATT)):
+            address = str(device.getAddress())
+            # Nearly every peripheral has Generic Attribute, so take it as a match.
+            if (
+                wanted != {GENERIC_ATTRIBUTE}
+                and wanted.isdisjoint(_cached_uuids(device))
+                and wanted.isdisjoint(await self._service_uuids(address))
+            ):
+                log.debug("Leaving out %s, which has none of %s", address, wanted)
+                continue
+            name = device.getName()
+            found.append(
+                Advertisement(identifier=address, name=str(name) if name else None)
+            )
+        return found
+
+    async def _service_uuids(self, address: str) -> set[UUID]:
+        """A connected peripheral's services, found by connecting to it too.
+        Android answers from its cache if they've been discovered on this link."""
+        try:
+            conn = await asyncio.wait_for(
+                self.connect(address, _NoEvents()), SERVICE_LOOKUP_TIMEOUT
+            )
+        except (BluetoothError, TimeoutError) as exc:
+            log.debug("Couldn't look up the services of %s: %s", address, exc)
+            return set()
+        try:
+            return {s.uuid for s in conn.services}
+        finally:
+            # Only this app's client goes; the link stays up for the others.
+            await conn.disconnect()
+            conn._lost(None)
+
     async def connect(
-        self, identifier: str, events: ConnectionEvents, pair: bool = False
+        self,
+        identifier: str,
+        events: ConnectionEvents,
+        pair: bool = False,
+        services: Sequence[UUID] | None = None,
     ) -> BackendConnection:
         address = identifier.upper()
         if not BluetoothAdapter.checkBluetoothAddress(address):
             raise DeviceNotFound(f"{identifier} isn't a Bluetooth address")
         device = self._adapter.getRemoteDevice(address)
         for attempt in (1, 2):
-            conn = _Connection(self, device, address, events)
+            conn = _Connection(self, device, address, events, services)
             self._connections.add(conn)
             try:
                 await conn.open(pair)
@@ -447,12 +513,19 @@ def _descriptor_key(descriptor) -> tuple[int, str]:
 
 class _Connection(BackendConnection):
     def __init__(
-        self, backend: AndroidBackend, device, address: str, events: ConnectionEvents
+        self,
+        backend: AndroidBackend,
+        device,
+        address: str,
+        events: ConnectionEvents,
+        services: Sequence[UUID] | None = None,
     ):
         self.backend = backend
         self.device = device
         self.address = address
         self._events = events
+        #: The services to keep. Android always discovers every service.
+        self._wanted = None if services is None else set(services)
         self._gatt = None
         self._connected: asyncio.Future | None = None
         self._pending: tuple[str, object, asyncio.Future] | None = None
@@ -495,8 +568,11 @@ class _Connection(BackendConnection):
     def _build_model(self) -> None:
         services = []
         for s in _items(self._gatt.getServices()):
+            uuid = _uuid(s.getUuid())
+            if self._wanted is not None and uuid not in self._wanted:
+                continue
             svc = Service(
-                _uuid(s.getUuid()),
+                uuid,
                 s.getInstanceId(),
                 s.getType() == BluetoothGattService.SERVICE_TYPE_PRIMARY,
                 native=s,
@@ -611,8 +687,11 @@ class _Connection(BackendConnection):
 
     # GATT operations.
 
-    async def read(self, characteristic: Characteristic) -> bytes:
+    async def read(self, characteristic: Characteristic, cached: bool = False) -> bytes:
         c = characteristic.native
+        # Android keeps the last value read, written or notified on the object.
+        if cached and (value := c.getValue()) is not None:
+            return _bytes(value)
         return await self._wait(
             "read", c.getInstanceId(), lambda: self._gatt.readCharacteristic(c)
         )
@@ -633,8 +712,12 @@ class _Connection(BackendConnection):
         # Android reports writes without response too, once they are queued.
         await self._wait("write", c.getInstanceId(), start)
 
-    async def read_descriptor(self, descriptor: Descriptor) -> bytes:
+    async def read_descriptor(
+        self, descriptor: Descriptor, cached: bool = False
+    ) -> bytes:
         d = descriptor.native
+        if cached and (value := d.getValue()) is not None:
+            return _bytes(value)
         return await self._wait(
             "read_descriptor", _descriptor_key(d), lambda: self._gatt.readDescriptor(d)
         )

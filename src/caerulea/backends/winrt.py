@@ -32,6 +32,10 @@ service UUIDs and data from both. Service-UUID filtering happens on the merged
 report, not in the watcher, which would drop the scan responses. Bluetooth 5
 extended advertisements are reported too, on Windows 10 2004 and later.
 
+Unknown peripherals: Windows can only make an object for a peripheral it
+knows, usually from a scan, so `connect()` raises `UnknownDevice` for any
+other and the core scans for it.
+
 Connecting: Windows has no connect or disconnect call. A `GattSession` with
 `maintain_connection = True` asks Windows to connect and stay connected, but
 Windows may not connect until there is a GATT request, so service discovery
@@ -57,12 +61,16 @@ import functools
 import logging
 import re
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
+from winrt.system import unbox_string
 from winrt.windows.devices.bluetooth import (
     BluetoothAdapter,
+    BluetoothAddressType,
     BluetoothCacheMode,
+    BluetoothConnectionStatus,
+    BluetoothDeviceId,
     BluetoothLEDevice,
 )
 from winrt.windows.devices.bluetooth.advertisement import (
@@ -74,6 +82,7 @@ from winrt.windows.devices.bluetooth.genericattributeprofile import (
 )
 from winrt.windows.devices.bluetooth.genericattributeprofile import (
     GattCommunicationStatus,
+    GattDeviceService,
     GattSession,
     GattSessionStatus,
     GattWriteOption,
@@ -100,8 +109,8 @@ from ..errors import (
     PermissionDenied,
 )
 from ..model import Advertisement, Characteristic, Descriptor, Properties, Service
-from ..uuids import CCCD, describe_uuid, normalize_uuid
-from .base import Backend, BackendConnection, ConnectionEvents
+from ..uuids import CCCD, GENERIC_ATTRIBUTE, describe_uuid, normalize_uuid
+from .base import Backend, BackendConnection, ConnectionEvents, UnknownDevice
 
 log = logging.getLogger("caerulea.winrt")
 
@@ -130,6 +139,7 @@ _SCAN_STOPPED = {
 }
 
 _ADDRESS = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$", re.IGNORECASE)
+_ADDRESS_PROPERTY = "System.Devices.Aep.DeviceAddress"
 
 #: Pairing attempts, strongest first. None means Windows' default level.
 _PROTECTION_LEVELS = (
@@ -221,6 +231,27 @@ async def _await(start: Callable[[], Any]):
         raise
 
 
+async def _has_service(device_id: str, service_uuids: Sequence[UUID]) -> bool:
+    """Whether Windows' cache says a device has any of `service_uuids`."""
+    bluetooth_id = BluetoothDeviceId.from_id(device_id)
+    for uuid in service_uuids:
+        # bleak found that a selector for a service UUID alone finds nothing,
+        # so each device is checked for each service.
+        selector = (
+            GattDeviceService.get_device_selector_for_bluetooth_device_id_and_uuid(
+                bluetooth_id, uuid, BluetoothCacheMode.CACHED
+            )
+        )
+        found = await _await(
+            lambda selector=selector: DeviceInformation.find_all_async_aqs_filter(
+                selector
+            )
+        )
+        if len(found):
+            return True
+    return False
+
+
 def _failure(result, what: str, connecting: bool = False) -> BluetoothError | None:
     """The error for a GATT result's `GattCommunicationStatus`, or None on success."""
     status = result.status
@@ -310,8 +341,35 @@ def _merge(packet: Advertisement, other: Advertisement | None) -> Advertisement:
 class WinRTBackend(Backend):
     name = "winrt"
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        cached_services: bool = False,
+        address_type: Literal["public", "random"] | None = None,
+    ) -> None:
+        """`cached_services=True` lets Windows answer service discovery from
+        its cache instead of asking the peripheral, which is much quicker for
+        one it has connected to before. Leave it off for a peripheral whose
+        services can change, such as one under development.
+
+        `address_type` is the kind of address the peripheral uses, `"public"`
+        or `"random"`, for one that Windows can't connect to without being
+        told. By default Windows works it out."""
         super().__init__()
+        kinds = {
+            "public": BluetoothAddressType.PUBLIC,
+            "random": BluetoothAddressType.RANDOM,
+        }
+        if address_type is not None and address_type not in kinds:
+            raise ValueError(
+                f"address_type must be 'public' or 'random', not {address_type!r}"
+            )
+        self._address_type = None if address_type is None else kinds[address_type]
+        self._cache_mode = (
+            BluetoothCacheMode.CACHED
+            if cached_services
+            else BluetoothCacheMode.UNCACHED
+        )
         self._radio = None
         self._watcher = None
         self._watcher_tokens: list[tuple[Callable, object]] = []
@@ -441,14 +499,40 @@ class WinRTBackend(Backend):
 
     # Connecting.
 
+    async def connected_peripherals(
+        self, service_uuids: Sequence[UUID]
+    ) -> list[Advertisement]:
+        self._check_radio()
+        # This selector already leaves out Bluetooth Classic devices.
+        selector = BluetoothLEDevice.get_device_selector_from_connection_status(
+            BluetoothConnectionStatus.CONNECTED
+        )
+        devices = await _await(
+            lambda: DeviceInformation.find_all_async(selector, [_ADDRESS_PROPERTY])
+        )
+        found = []
+        for info in devices:
+            # Nearly every peripheral has Generic Attribute, so take it as a match.
+            if set(service_uuids) != {GENERIC_ATTRIBUTE} and not await _has_service(
+                info.id, service_uuids
+            ):
+                continue
+            address = unbox_string(info.properties[_ADDRESS_PROPERTY]).upper()
+            found.append(Advertisement(identifier=address, name=info.name or None))
+        return found
+
     async def connect(
-        self, identifier: str, events: ConnectionEvents, pair: bool = False
+        self,
+        identifier: str,
+        events: ConnectionEvents,
+        pair: bool = False,
+        services: Sequence[UUID] | None = None,
     ) -> BackendConnection:
         self._check_radio()
         conn = _Connection(self, _parse_address(identifier), identifier.upper(), events)
         self._connections.add(conn)
         try:
-            await conn.open(pair)
+            await conn.open(pair, services)
         except BaseException:
             self._connections.discard(conn)
             raise
@@ -491,16 +575,20 @@ class _Connection(BackendConnection):
             self._tokens.remove(entry)
             _quietly(getattr(entry[0], f"remove_{entry[1]}"), entry[2])
 
-    async def open(self, pair: bool) -> None:
+    async def open(self, pair: bool, services: Sequence[UUID] | None) -> None:
         self._active = self.backend.loop.create_future()
         try:
+            address_type = self.backend._address_type
+            args = (
+                (self.address,)
+                if address_type is None
+                else (self.address, address_type)
+            )
             device = await self._call(
-                lambda: BluetoothLEDevice.from_bluetooth_address_async(self.address)
+                lambda: BluetoothLEDevice.from_bluetooth_address_async(*args)
             )
             if device is None:
-                raise DeviceNotFound(
-                    f"Windows doesn't know {self.identifier}; scan for it first"
-                )
+                raise UnknownDevice(f"Windows doesn't know {self.identifier}")
             self._device = device
             if pair:
                 await self.pair()  # This connects, if need be.
@@ -517,7 +605,7 @@ class _Connection(BackendConnection):
             )
             self._watch(session, "max_pdu_size_changed", self._on_max_pdu_size_changed)
             session.maintain_connection = True
-            await self._discover()
+            await self._discover(services)
             # No event comes if the session was already active, say because
             # the peripheral is paired and connected.
             if (
@@ -537,19 +625,20 @@ class _Connection(BackendConnection):
             raise
         self._opened = True
 
-    async def _discover(self) -> None:
-        mode = BluetoothCacheMode.UNCACHED
-        while True:  # The first request is what makes Windows connect.
-            result = await self._call(
-                lambda: self._device.get_gatt_services_async(mode)
-            )
-            if result.status != GattCommunicationStatus.UNREACHABLE:
-                break
-            log.debug("%s is unreachable; retrying service discovery", self.identifier)
-            await asyncio.sleep(RETRY_INTERVAL)
-        _check(result, "Discovering services", connecting=True)
-        # Hold every service until release: Windows keeps the link while any is open.
-        self._native_services = list(result.services)
+    async def _discover(self, wanted: Sequence[UUID] | None) -> None:
+        mode = self.backend._cache_mode
+        device = self._device
+        if wanted is None:
+            requests = [lambda: device.get_gatt_services_async(mode)]
+        else:
+            requests = [
+                lambda uuid=uuid: device.get_gatt_services_for_uuid_async(uuid, mode)
+                for uuid in wanted
+            ]
+        for request in requests:
+            # Hold every service until release: Windows keeps the link while
+            # any is open.
+            self._native_services.extend(await self._services(request))
         services = []
         for s in self._native_services:
             svc = Service(_uuid(s.uuid), s.attribute_handle, True, native=s)
@@ -571,6 +660,15 @@ class _Connection(BackendConnection):
                 svc.characteristics.append(ch)
             services.append(svc)
         self.services = services
+
+    async def _services(self, start: Callable[[], Any]) -> list:
+        while True:  # The first request is what makes Windows connect.
+            result = await self._call(start)
+            if result.status != GattCommunicationStatus.UNREACHABLE:
+                break
+            log.debug("%s is unreachable; retrying service discovery", self.identifier)
+            await asyncio.sleep(RETRY_INTERVAL)
+        return list(_check(result, "Discovering services", connecting=True).services)
 
     async def _children(self, start: Callable[[], Any], field: str, what: str) -> list:
         result = await self._call(start)
@@ -671,11 +769,10 @@ class _Connection(BackendConnection):
 
     # GATT operations.
 
-    async def read(self, characteristic: Characteristic) -> bytes:
+    async def read(self, characteristic: Characteristic, cached: bool = False) -> bytes:
         c = characteristic.native
-        result = await self._call(
-            lambda: c.read_value_async(BluetoothCacheMode.UNCACHED)
-        )
+        mode = BluetoothCacheMode.CACHED if cached else BluetoothCacheMode.UNCACHED
+        result = await self._call(lambda: c.read_value_async(mode))
         return _bytes(
             _check(result, f"Reading {describe_uuid(characteristic.uuid)}").value
         )
@@ -694,11 +791,12 @@ class _Connection(BackendConnection):
         )
         _check(result, f"Writing {describe_uuid(characteristic.uuid)}")
 
-    async def read_descriptor(self, descriptor: Descriptor) -> bytes:
+    async def read_descriptor(
+        self, descriptor: Descriptor, cached: bool = False
+    ) -> bytes:
         d = descriptor.native
-        result = await self._call(
-            lambda: d.read_value_async(BluetoothCacheMode.UNCACHED)
-        )
+        mode = BluetoothCacheMode.CACHED if cached else BluetoothCacheMode.UNCACHED
+        result = await self._call(lambda: d.read_value_async(mode))
         return _bytes(
             _check(result, f"Reading descriptor {describe_uuid(descriptor.uuid)}").value
         )

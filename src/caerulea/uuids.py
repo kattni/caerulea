@@ -86,6 +86,7 @@ KNOWN = {
 }
 
 CCCD = normalize_uuid(0x2902)
+GENERIC_ATTRIBUTE = normalize_uuid(0x1801)
 
 
 def describe_uuid(value: UUIDLike) -> str:

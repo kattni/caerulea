@@ -36,8 +36,9 @@ socket of its own, one per packet, and leaves `Value` alone (see
 `notify_io_cb()` in `src/gatt-client.c`), so only reads change it. Closing the
 socket unsubscribes, and BlueZ closes its end when the peripheral disconnects.
 
-Peripherals are identified by MAC address. BlueZ must already know a
-peripheral to connect to it, which in practice means scanning for it first.
+Peripherals are identified by MAC address. BlueZ only connects to a
+peripheral it knows, which in practice means one it has seen in a scan, so
+`connect()` raises `UnknownDevice` for any other and the core scans for it.
 
 The user needs permission to talk to `org.bluez` on the system bus. Most
 distributions allow it by default; some limit it to the `bluetooth` group.
@@ -88,7 +89,7 @@ from ..errors import (
 )
 from ..model import Advertisement, Characteristic, Descriptor, Properties, Service
 from ..uuids import CCCD, describe_uuid, normalize_uuid
-from .base import Backend, BackendConnection, ConnectionEvents
+from .base import Backend, BackendConnection, ConnectionEvents, UnknownDevice
 
 log = logging.getLogger("caerulea.bluez")
 
@@ -728,8 +729,28 @@ class BlueZBackend(Backend):
 
     # Connecting.
 
+    async def connected_peripherals(
+        self, service_uuids: Sequence[UUID]
+    ) -> list[Advertisement]:
+        # Once BlueZ has discovered a peripheral's services, its UUIDs include
+        # them, so this matches what bleak and CoreBluetooth match.
+        self._check_adapter()
+        wanted = set(service_uuids)
+        return [
+            Advertisement(identifier=props["Address"], name=props.get("Name"))
+            for props in self._devices.values()
+            if "Address" in props
+            and props.get("Connected")
+            and props.get("ServicesResolved")
+            and not wanted.isdisjoint(normalize_uuid(u) for u in props.get("UUIDs", ()))
+        ]
+
     async def connect(
-        self, identifier: str, events: ConnectionEvents, pair: bool = False
+        self,
+        identifier: str,
+        events: ConnectionEvents,
+        pair: bool = False,
+        services: Sequence[UUID] | None = None,
     ) -> BackendConnection:
         self._check_adapter()
         address = identifier.upper()
@@ -737,10 +758,10 @@ class BlueZBackend(Backend):
             raise DeviceNotFound(f"{identifier} isn't a Bluetooth address")
         path = f"{self._adapter_path}/dev_{address.replace(':', '_')}"
         if path not in self._devices:
-            raise DeviceNotFound(f"BlueZ doesn't know {identifier}; scan for it first")
+            raise UnknownDevice(f"BlueZ doesn't know {identifier}")
         if path in self._connections:
             raise ConnectionFailed(f"Already connected or connecting to {identifier}")
-        conn = _Connection(self, path, address, events)
+        conn = _Connection(self, path, address, events, services)
         self._connections[path] = conn
         try:
             await conn.open(pair)
@@ -778,12 +799,19 @@ class _ReadHold:
 
 class _Connection(BackendConnection):
     def __init__(
-        self, backend: BlueZBackend, path: str, address: str, events: ConnectionEvents
+        self,
+        backend: BlueZBackend,
+        path: str,
+        address: str,
+        events: ConnectionEvents,
+        services: Sequence[UUID] | None,
     ):
         self.backend = backend
         self.path = path
         self.address = address
         self._events = events
+        #: The services to keep. BlueZ always discovers every service.
+        self._wanted = None if services is None else set(services)
         #: Resolved when BlueZ has discovered the GATT table; fails if the
         #: connection drops first.
         self._ready: asyncio.Future = backend.loop.create_future()
@@ -843,14 +871,19 @@ class _Connection(BackendConnection):
 
         services: dict[str, Service] = {}
         for path, props in mine(GATT_SERVICE):
+            uuid = normalize_uuid(props["UUID"])
+            if self._wanted is not None and uuid not in self._wanted:
+                continue
             services[path] = Service(
-                normalize_uuid(props["UUID"]),
+                uuid,
                 _handle(path, props),
                 bool(props.get("Primary", True)),
                 native=path,
             )
         characteristics: dict[str, Characteristic] = {}
         for path, props in mine(GATT_CHARACTERISTIC):
+            if "MTU" in props:
+                self.mtu = props["MTU"]
             svc = services.get(props.get("Service", path.rpartition("/")[0]))
             if svc is None:
                 continue
@@ -865,8 +898,6 @@ class _Connection(BackendConnection):
             characteristics[path] = ch
             if "NotifyAcquired" in props:
                 self._acquirable.add(path)
-            if "MTU" in props:
-                self.mtu = props["MTU"]
         for path, props in mine(GATT_DESCRIPTOR):
             ch = characteristics.get(
                 props.get("Characteristic", path.rpartition("/")[0])
@@ -931,9 +962,25 @@ class _Connection(BackendConnection):
         if self._closed:
             raise NotConnected(f"{self.address} is disconnected")
 
-    async def read(self, characteristic: Characteristic) -> bytes:
+    async def _cached(self, path: str, interface: str) -> bytes:
+        """BlueZ's copy of a value, from its `Value` property. It's empty
+        until BlueZ has one."""
+        body = await self.backend._call(
+            path,
+            PROPERTIES,
+            "Get",
+            "ss",
+            [interface, "Value"],
+            what="Reading the cached value failed",
+            error=GattError,
+        )
+        return bytes(body[0].value)
+
+    async def read(self, characteristic: Characteristic, cached: bool = False) -> bytes:
         self._check_open()
         path = characteristic.native
+        if cached and (value := await self._cached(path, GATT_CHARACTERISTIC)):
+            return value
         hold = self._holds.setdefault(path, _ReadHold())
         hold.reads += 1
         call = asyncio.ensure_future(
@@ -984,8 +1031,12 @@ class _Connection(BackendConnection):
             error=GattError,
         )
 
-    async def read_descriptor(self, descriptor: Descriptor) -> bytes:
+    async def read_descriptor(
+        self, descriptor: Descriptor, cached: bool = False
+    ) -> bytes:
         self._check_open()
+        if cached and (value := await self._cached(descriptor.native, GATT_DESCRIPTOR)):
+            return value
         body = await self.backend._call(
             descriptor.native,
             GATT_DESCRIPTOR,

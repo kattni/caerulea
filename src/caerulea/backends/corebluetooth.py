@@ -8,6 +8,9 @@ delegates convert Objective-C values to Python ones on that thread and
 Apple platforms hide MAC addresses: `Advertisement.identifier` is a UUID that
 CoreBluetooth assigns per host.
 
+CoreBluetooth only connects to a peripheral this host has seen, so `connect()`
+raises `UnknownDevice` for any other and the core scans for it.
+
 CoreBluetooth reports read results and notifications through the same delegate
 method, `peripheral:didUpdateValueForCharacteristic:error:`, so a notification
 that arrives while a read of the same characteristic is in flight looks just
@@ -57,7 +60,7 @@ from ..errors import (
 )
 from ..model import Advertisement, Characteristic, Descriptor, Properties, Service
 from ..uuids import CCCD, describe_uuid, normalize_uuid
-from .base import Backend, BackendConnection, ConnectionEvents
+from .base import Backend, BackendConnection, ConnectionEvents, UnknownDevice
 
 log = logging.getLogger("caerulea.corebluetooth")
 
@@ -116,6 +119,12 @@ def _uuid(cbuuid) -> UUID:
 
 def _identifier(peripheral) -> str:
     return str(peripheral.identifier.UUIDString)
+
+
+def _cbuuids(uuids: Sequence[UUID]):
+    """An NSArray of CBUUIDs."""
+    CBUUID = ObjCClass("CBUUID")
+    return ns_from_py([CBUUID.UUIDWithString(str(u)) for u in uuids])
 
 
 def _advertisement(peripheral, data, rssi) -> Advertisement:
@@ -416,25 +425,48 @@ class CoreBluetoothBackend(Backend):
         if self._manager is not None:
             self._manager.stopScan()
 
+    async def connected_peripherals(
+        self, service_uuids: Sequence[UUID]
+    ) -> list[Advertisement]:
+        self._check_state()
+        found = []
+        for peripheral in self._manager.retrieveConnectedPeripheralsWithServices(
+            _cbuuids(service_uuids)
+        ):
+            identifier = _identifier(peripheral)
+            self._peripherals[identifier] = peripheral
+            name = peripheral.name
+            found.append(
+                Advertisement(
+                    identifier=identifier, name=None if name is None else str(name)
+                )
+            )
+        return found
+
     def _retrieve(self, identifier: str):
         nsuuid = NSUUID.alloc().initWithUUIDString(identifier)
         if nsuuid is None:
-            return None
+            raise DeviceNotFound(
+                f"{identifier} isn't a peripheral identifier, which on Apple "
+                "platforms is a UUID"
+            )
         for peripheral in self._manager.retrievePeripheralsWithIdentifiers(
             ns_from_py([nsuuid])
         ):
             return peripheral
-        return None
+        raise UnknownDevice(f"This computer hasn't seen {identifier}")
 
     async def connect(
-        self, identifier: str, events: ConnectionEvents, pair: bool = False
+        self,
+        identifier: str,
+        events: ConnectionEvents,
+        pair: bool = False,
+        services: Sequence[UUID] | None = None,
     ) -> BackendConnection:
         self._check_state()
         peripheral = self._peripherals.get(identifier) or self._retrieve(identifier)
-        if peripheral is None:
-            raise DeviceNotFound(
-                f"{identifier} hasn't been seen by this computer; scan for it first"
-            )
+        # The delegates report the identifier in CoreBluetooth's own case.
+        identifier = _identifier(peripheral)
         if identifier in self._connecting or identifier in self._connections:
             raise ConnectionFailed(f"Already connected or connecting to {identifier}")
         conn = _Connection(self, peripheral, identifier, events)
@@ -444,7 +476,7 @@ class CoreBluetoothBackend(Backend):
         try:
             await waiter
             self._connections[identifier] = conn
-            await conn.discover()
+            await conn.discover(services)
         except BaseException:
             self._connections.pop(identifier, None)
             conn._detach()
@@ -543,9 +575,10 @@ class _Connection(BackendConnection):
 
     # Discovery.
 
-    async def discover(self) -> None:
+    async def discover(self, services: Sequence[UUID] | None) -> None:
         p = self.peripheral
-        await self._wait("services", None, lambda: p.discoverServices(None))
+        wanted = None if services is None else _cbuuids(services)
+        await self._wait("services", None, lambda: p.discoverServices(wanted))
         handles = itertools.count(1)
         services = []
         for s in p.services or []:
@@ -580,8 +613,10 @@ class _Connection(BackendConnection):
 
     # GATT operations.
 
-    async def read(self, characteristic: Characteristic) -> bytes:
+    async def read(self, characteristic: Characteristic, cached: bool = False) -> bytes:
         c = characteristic.native
+        if cached and (value := c.value) is not None:
+            return py_from_ns(value)
         return await self._wait(
             "read", c, lambda: self.peripheral.readValueForCharacteristic(c)
         )
@@ -605,8 +640,12 @@ class _Connection(BackendConnection):
             await self._ready_to_send.wait()
         self.peripheral.writeValue(value, forCharacteristic=c, type=WITHOUT_RESPONSE)
 
-    async def read_descriptor(self, descriptor: Descriptor) -> bytes:
+    async def read_descriptor(
+        self, descriptor: Descriptor, cached: bool = False
+    ) -> bytes:
         d = descriptor.native
+        if cached and d.value is not None:
+            return _descriptor_bytes(d)
         return await self._wait(
             "read_descriptor", d, lambda: self.peripheral.readValueForDescriptor(d)
         )

@@ -40,9 +40,16 @@ from collections.abc import Callable, Sequence
 from typing import Protocol
 from uuid import UUID
 
+from ..errors import DeviceNotFound
 from ..model import Advertisement, Characteristic, Descriptor, Service
 
 log = logging.getLogger("caerulea")
+
+
+class UnknownDevice(DeviceNotFound):
+    """Raised by `Backend.connect()` when the identifier is valid but the OS
+    can't connect to the peripheral until a scan has seen it. The core then
+    scans for it and tries once more."""
 
 
 class ConnectionEvents(Protocol):
@@ -125,9 +132,21 @@ class Backend(abc.ABC):
 
     @abc.abstractmethod
     async def connect(
-        self, identifier: str, events: ConnectionEvents, pair: bool = False
+        self,
+        identifier: str,
+        events: ConnectionEvents,
+        pair: bool = False,
+        services: Sequence[UUID] | None = None,
     ) -> BackendConnection:
-        """Connect and discover the whole GATT table before returning.
+        """Connect and discover the GATT table before returning.
+
+        If `services` isn't None, discover only those services. A platform
+        that can't discover selectively discovers them all and leaves out the
+        rest.
+
+        Raise `DeviceNotFound` at once if `identifier` isn't valid on this
+        platform, and `UnknownDevice` if it is but the OS can't connect to the
+        peripheral before a scan has seen it.
 
         If `pair` is true, pair first, unless already paired, as
         `BackendConnection.pair()` does; a platform that pairs on demand
@@ -135,6 +154,18 @@ class Backend(abc.ABC):
 
         If cancelled, abandon the attempt so the peripheral is not left
         connected."""
+
+    async def connected_peripherals(
+        self, service_uuids: Sequence[UUID]
+    ) -> list[Advertisement]:
+        """The peripherals the OS has connected, through any app, that have at
+        least one of `service_uuids`, which is never empty. Return each as an
+        `Advertisement` with `identifier` and `name`, which `connect()` must
+        accept. The Generic Attribute service (0x1801) should match every
+        peripheral, since nearly all have it."""
+        raise NotImplementedError(
+            f"The {self.name} backend can't list connected peripherals"
+        )
 
 
 class BackendConnection(abc.ABC):
@@ -145,7 +176,9 @@ class BackendConnection(abc.ABC):
     mtu: int = 23
 
     @abc.abstractmethod
-    async def read(self, characteristic: Characteristic) -> bytes: ...
+    async def read(self, characteristic: Characteristic, cached: bool = False) -> bytes:
+        """Read a value. If `cached`, return the OS's own copy of it instead,
+        without asking the peripheral, unless the OS has none."""
 
     @abc.abstractmethod
     async def write(
@@ -153,7 +186,10 @@ class BackendConnection(abc.ABC):
     ) -> None: ...
 
     @abc.abstractmethod
-    async def read_descriptor(self, descriptor: Descriptor) -> bytes: ...
+    async def read_descriptor(
+        self, descriptor: Descriptor, cached: bool = False
+    ) -> bytes:
+        """Read a value, or with `cached`, the OS's copy, as `read()` does."""
 
     @abc.abstractmethod
     async def write_descriptor(self, descriptor: Descriptor, data: bytes) -> None: ...

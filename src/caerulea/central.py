@@ -9,10 +9,10 @@ from collections.abc import Awaitable, Callable, Iterable, Sequence
 from typing import Generic, NamedTuple, Self, TypeVar
 from uuid import UUID
 
-from .backends import Backend, BackendConnection, default_backend
+from .backends import Backend, BackendConnection, UnknownDevice, default_backend
 from .errors import AttributeNotFound, BluetoothError, DeviceNotFound, NotConnected
 from .model import Advertisement, Characteristic, Descriptor, Properties, Service, _find
-from .uuids import UUIDLike, describe_uuid, normalize_uuid
+from .uuids import GENERIC_ATTRIBUTE, UUIDLike, describe_uuid, normalize_uuid
 
 log = logging.getLogger("caerulea")
 
@@ -283,41 +283,113 @@ class Central:
         )
         raise DeviceNotFound(f"Nothing matching {criteria} was seen within {timeout}s")
 
+    async def connected_peripherals(
+        self, *, service_uuids: Iterable[UUIDLike] = (GENERIC_ATTRIBUTE,)
+    ) -> list[Advertisement]:
+        """The peripherals the OS already has connected, through this app or
+        any other, that have at least one of `service_uuids`. Pass one to
+        `connect()` to use it here without scanning. (`connections` lists only
+        this `Central`'s own connections.)
+
+        Each is an `Advertisement` with only `identifier` and `name` filled
+        in, since nothing was heard over the air. The default, the Generic
+        Attribute service (0x1801), is one nearly every peripheral has, so it
+        matches them all. Other services can be slow to check on Windows and
+        Android, which may have to look up each peripheral's services; on
+        Android that means connecting to it."""
+        wanted = list(dict.fromkeys(normalize_uuid(u) for u in service_uuids))
+        if not wanted:
+            raise ValueError("Give at least one service UUID")
+        await self.open()
+        return await self.backend.connected_peripherals(wanted)
+
     async def connect(
         self,
         target: Advertisement | str,
         *,
         timeout: float | None = 15.0,
         pair: bool = False,
+        services: Iterable[UUIDLike] | None = None,
     ) -> Connection:
         """Connect to a peripheral and discover its services.
 
-        `target` is an `Advertisement` or its `identifier`. On Apple platforms
-        the peripheral must have been seen in a scan by this process first.
+        `target` is an `Advertisement` or its `identifier`. BlueZ, Windows and
+        Apple platforms can only connect to a peripheral they have seen
+        advertising, so if the OS doesn't know it yet, this scans for it
+        first. The scan counts towards `timeout`, and can't start while
+        another scan is running.
 
         `pair=True` pairs before discovering services, unless already paired,
         for peripherals that hide or refuse them until then. `timeout` covers
         pairing too. Apple platforms ignore it, since they pair on demand: see
-        `Connection.pair()`."""
+        `Connection.pair()`.
+
+        `services` limits discovery to the services named, which is quicker
+        on Windows and Apple platforms. `Connection.services` then holds only
+        those of them that the peripheral has."""
+        wanted = None
+        if services is not None:
+            wanted = list(dict.fromkeys(normalize_uuid(u) for u in services))
+            if not wanted:
+                raise ValueError("Give at least one service, or None for all of them")
         await self.open()
         if isinstance(target, Advertisement):
             identifier, name = target.identifier, target.name
         else:
             identifier, name = target, None
         conn = Connection(self, identifier, name)
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
+
+        def remaining() -> float | None:
+            return None if deadline is None else max(0.0, deadline - loop.time())
+
+        async def attempt() -> BackendConnection:
+            try:
+                return await asyncio.wait_for(
+                    self.backend.connect(
+                        identifier, conn._events, pair=pair, services=wanted
+                    ),
+                    remaining(),
+                )
+            except TimeoutError:
+                raise TimeoutError(
+                    f"Connecting to {identifier} timed out after {timeout}s"
+                ) from None
+
         try:
-            backend_conn = await asyncio.wait_for(
-                self.backend.connect(identifier, conn._events, pair=pair), timeout
-            )
-        except TimeoutError:
-            raise TimeoutError(
-                f"Connecting to {identifier} timed out after {timeout}s"
-            ) from None
+            backend_conn = await attempt()
+        except UnknownDevice as exc:
+            adv = await self._scan_for(identifier, exc, remaining(), timeout)
+            conn.name = conn.name or adv.name
+            backend_conn = await attempt()
         conn._attach(backend_conn)
         if conn.is_connected:
             self._connections.add(conn)
         log.debug("Connected to %s", identifier)
         return conn
+
+    async def _scan_for(
+        self,
+        identifier: str,
+        unknown: UnknownDevice,
+        timeout: float | None,
+        connect_timeout: float | None,
+    ) -> Advertisement:
+        """Scan for a peripheral the OS doesn't know yet, so `connect()` can
+        try again."""
+        if self._scanner is not None:
+            raise DeviceNotFound(
+                f"{unknown}, and it can't be scanned for while another scan is running"
+            ) from None
+        log.debug("%s; scanning for it", unknown)
+        try:
+            return await self.find(identifier=identifier, timeout=timeout)
+        except DeviceNotFound:
+            raise DeviceNotFound(
+                f"{unknown}, and a scan didn't see it within the "
+                f"{connect_timeout}s connection timeout"
+            ) from None
 
     # Called by Scanner.
 
@@ -600,12 +672,27 @@ class Connection:
     # GATT operations.
 
     async def read(
-        self, characteristic: Characteristic | UUIDLike, *, timeout: float | None = 10.0
+        self,
+        characteristic: Characteristic | UUIDLike,
+        *,
+        cached: bool = False,
+        timeout: float | None = 10.0,
     ) -> bytes:
+        """Read a value from the peripheral.
+
+        `cached=True` returns the OS's own copy of the value instead, without
+        asking the peripheral: usually the last value read or notified,
+        through any app. Where the OS has no copy, it reads from the
+        peripheral after all. BlueZ's copy is empty until it has one, so on
+        Linux an empty value is always read again."""
         ch = self._char(characteristic)
         backend = self._require()
         return await self._run(
-            f"Reading {describe_uuid(ch.uuid)}", backend.read, ch, timeout=timeout
+            f"Reading {describe_uuid(ch.uuid)}",
+            backend.read,
+            ch,
+            cached,
+            timeout=timeout,
         )
 
     async def write(
@@ -646,13 +733,19 @@ class Connection:
         )
 
     async def read_descriptor(
-        self, descriptor: Descriptor, *, timeout: float | None = 10.0
+        self,
+        descriptor: Descriptor,
+        *,
+        cached: bool = False,
+        timeout: float | None = 10.0,
     ) -> bytes:
+        """Read a descriptor's value. `cached` works as it does for `read()`."""
         backend = self._require()
         return await self._run(
             f"Reading descriptor {describe_uuid(descriptor.uuid)}",
             backend.read_descriptor,
             descriptor,
+            cached,
             timeout=timeout,
         )
 
