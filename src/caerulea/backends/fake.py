@@ -32,7 +32,7 @@ from ..errors import (
     PermissionDenied,
 )
 from ..model import Advertisement, Characteristic, Descriptor, Properties, Service
-from ..uuids import CCCD, UUIDLike, normalize_uuid
+from ..uuids import CCCD, GENERIC_ATTRIBUTE, UUIDLike, normalize_uuid
 from .base import Backend, BackendConnection, ConnectionEvents
 
 
@@ -206,6 +206,22 @@ class FakeBackend(Backend):
                 if p.advertising and (not wanted or wanted & set(p.service_uuids)):
                     self.post(self.emit_advertisement, p.advertisement())
             await asyncio.sleep(interval)
+
+    async def connected_peripherals(
+        self, service_uuids: Sequence[UUID]
+    ) -> list[Advertisement]:
+        """The peripherals connected through this backend. Fake peripherals
+        don't list the Generic Attribute service, so it matches them all."""
+        wanted = set(service_uuids)
+        return [
+            Advertisement(identifier=p.identifier, name=p.name)
+            for p in self.peripherals
+            if p.connected
+            and (
+                GENERIC_ATTRIBUTE in wanted
+                or not wanted.isdisjoint(s.uuid for s in p.services)
+            )
+        ]
 
     async def connect(
         self, identifier: str, events: ConnectionEvents

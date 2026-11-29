@@ -11,7 +11,7 @@ from typing import Generic, Self, TypeVar
 from .backends import Backend, BackendConnection, UnknownDevice, default_backend
 from .errors import BluetoothError, DeviceNotFound, NotConnected
 from .model import Advertisement, Characteristic, Descriptor, Properties, Service, _find
-from .uuids import UUIDLike, describe_uuid, normalize_uuid
+from .uuids import GENERIC_ATTRIBUTE, UUIDLike, describe_uuid, normalize_uuid
 
 log = logging.getLogger("caerulea")
 
@@ -189,6 +189,26 @@ class Central:
             or "match()"
         )
         raise DeviceNotFound(f"Nothing matching {criteria} was seen within {timeout}s")
+
+    async def connected_peripherals(
+        self, *, service_uuids: Iterable[UUIDLike] = (GENERIC_ATTRIBUTE,)
+    ) -> list[Advertisement]:
+        """The peripherals the OS already has connected, through this app or
+        any other, that have at least one of `service_uuids`. Pass one to
+        `connect()` to use it here without scanning. (`connections` lists only
+        this `Central`'s own connections.)
+
+        Each is an `Advertisement` with only `identifier` and `name` filled
+        in, since nothing was heard over the air. The default, the Generic
+        Attribute service (0x1801), is one nearly every peripheral has, so it
+        matches them all. Other services can be slow to check on Windows and
+        Android, which may have to look up each peripheral's services; on
+        Android that means connecting to it."""
+        wanted = list(dict.fromkeys(normalize_uuid(u) for u in service_uuids))
+        if not wanted:
+            raise ValueError("Give at least one service UUID")
+        await self.open()
+        return await self.backend.connected_peripherals(wanted)
 
     async def connect(
         self, target: Advertisement | str, *, timeout: float | None = 15.0

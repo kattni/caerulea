@@ -116,6 +116,18 @@ class Backend(abc.ABC):
         If cancelled, abandon the attempt so the peripheral is not left
         connected."""
 
+    async def connected_peripherals(
+        self, service_uuids: Sequence[UUID]
+    ) -> list[Advertisement]:
+        """The peripherals the OS has connected, through any app, that have at
+        least one of `service_uuids`, which is never empty. Return each as an
+        `Advertisement` with `identifier` and `name`, which `connect()` must
+        accept. The Generic Attribute service (0x1801) should match every
+        peripheral, since nearly all have it."""
+        raise NotImplementedError(
+            f"The {self.name} backend can't list connected peripherals"
+        )
+
 
 class BackendConnection(abc.ABC):
     """One open connection, with its GATT table already discovered."""

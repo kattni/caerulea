@@ -26,6 +26,7 @@ from android.bluetooth import (
     BluetoothDevice,
     BluetoothGattService,
     BluetoothManager,
+    BluetoothProfile,
 )
 from android.bluetooth.le import ScanFilter, ScanSettings
 from android.content import Context
@@ -45,7 +46,7 @@ from ..errors import (
     PermissionDenied,
 )
 from ..model import Advertisement, Characteristic, Descriptor, Properties, Service
-from ..uuids import CCCD, normalize_uuid
+from ..uuids import CCCD, GENERIC_ATTRIBUTE, normalize_uuid
 from .base import Backend, BackendConnection, ConnectionEvents
 
 log = logging.getLogger("caerulea.android")
@@ -57,6 +58,8 @@ GATT_ERROR = 133
 STATE_DISCONNECTED, STATE_CONNECTED = 0, 2
 WRITE_TYPE_NO_RESPONSE, WRITE_TYPE_DEFAULT = 1, 2
 NO_TX_POWER = -2147483648  # ScanRecord's Integer.MIN_VALUE for "absent".
+#: Seconds `connected_peripherals()` spends looking up one peripheral's services.
+SERVICE_LOOKUP_TIMEOUT = 10.0
 
 DISCONNECT_REASONS = {
     8: "the connection timed out",
@@ -95,6 +98,23 @@ def _items(collection) -> list:
     """The elements of a java.util.Collection (or null). Chaquopy doesn't make
     Java collections iterable, but it does make Java arrays iterable."""
     return [] if collection is None else list(collection.toArray())
+
+
+def _cached_uuids(device) -> set[UUID]:
+    """The service UUIDs Android has cached for a `BluetoothDevice`, which it
+    only does for a few well-known profiles."""
+    uuids = device.getUuids()
+    return set() if uuids is None else {_uuid(p.getUuid()) for p in uuids}
+
+
+class _NoEvents:
+    """`ConnectionEvents` for a connection nobody listens to."""
+
+    def notification(self, characteristic: Characteristic, data: bytes) -> None:
+        pass
+
+    def disconnected(self, error: BaseException | None) -> None:
+        pass
 
 
 def _required_permissions() -> list[str]:
@@ -216,6 +236,7 @@ class AndroidBackend(Backend):
         super().__init__()
         self._context = context
         self._request_permissions = request_permissions
+        self._manager = None
         self._adapter = None
         self._scanner = None
         self._scan_callback = None
@@ -244,6 +265,7 @@ class AndroidBackend(Backend):
             raise AdapterUnavailable("This device has no Bluetooth adapter")
         if not adapter.isEnabled():
             raise AdapterUnavailable("Bluetooth is turned off")
+        self._manager = manager
         self._adapter = adapter
 
     async def _ensure_permissions(self) -> None:
@@ -308,6 +330,46 @@ class AndroidBackend(Backend):
         self._scanner = self._scan_callback = None
 
     # Connecting.
+
+    async def connected_peripherals(
+        self, service_uuids: Sequence[UUID]
+    ) -> list[Advertisement]:
+        if not self._adapter.isEnabled():
+            raise AdapterUnavailable("Bluetooth is turned off")
+        wanted = set(service_uuids)
+        found = []
+        for device in _items(self._manager.getConnectedDevices(BluetoothProfile.GATT)):
+            address = str(device.getAddress())
+            # Nearly every peripheral has Generic Attribute, so take it as a match.
+            if (
+                wanted != {GENERIC_ATTRIBUTE}
+                and wanted.isdisjoint(_cached_uuids(device))
+                and wanted.isdisjoint(await self._service_uuids(address))
+            ):
+                log.debug("Leaving out %s, which has none of %s", address, wanted)
+                continue
+            name = device.getName()
+            found.append(
+                Advertisement(identifier=address, name=str(name) if name else None)
+            )
+        return found
+
+    async def _service_uuids(self, address: str) -> set[UUID]:
+        """A connected peripheral's services, found by connecting to it too.
+        Android answers from its cache if they've been discovered on this link."""
+        try:
+            conn = await asyncio.wait_for(
+                self.connect(address, _NoEvents()), SERVICE_LOOKUP_TIMEOUT
+            )
+        except (BluetoothError, TimeoutError) as exc:
+            log.debug("Couldn't look up the services of %s: %s", address, exc)
+            return set()
+        try:
+            return {s.uuid for s in conn.services}
+        finally:
+            # Only this app's client goes; the link stays up for the others.
+            await conn.disconnect()
+            conn._lost(None)
 
     async def connect(
         self, identifier: str, events: ConnectionEvents

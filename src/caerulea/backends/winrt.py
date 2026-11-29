@@ -58,9 +58,12 @@ from collections.abc import Callable, Sequence
 from typing import Any
 from uuid import UUID
 
+from winrt.system import unbox_string
 from winrt.windows.devices.bluetooth import (
     BluetoothAdapter,
     BluetoothCacheMode,
+    BluetoothConnectionStatus,
+    BluetoothDeviceId,
     BluetoothLEDevice,
 )
 from winrt.windows.devices.bluetooth.advertisement import (
@@ -72,10 +75,12 @@ from winrt.windows.devices.bluetooth.genericattributeprofile import (
 )
 from winrt.windows.devices.bluetooth.genericattributeprofile import (
     GattCommunicationStatus,
+    GattDeviceService,
     GattSession,
     GattSessionStatus,
     GattWriteOption,
 )
+from winrt.windows.devices.enumeration import DeviceInformation
 from winrt.windows.devices.radios import RadioState
 from winrt.windows.storage.streams import Buffer
 
@@ -89,7 +94,7 @@ from ..errors import (
     PermissionDenied,
 )
 from ..model import Advertisement, Characteristic, Descriptor, Properties, Service
-from ..uuids import CCCD, describe_uuid, normalize_uuid
+from ..uuids import CCCD, GENERIC_ATTRIBUTE, describe_uuid, normalize_uuid
 from .base import Backend, BackendConnection, ConnectionEvents, UnknownDevice
 
 log = logging.getLogger("caerulea.winrt")
@@ -118,6 +123,7 @@ _SCAN_STOPPED = {
 }
 
 _ADDRESS = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$", re.IGNORECASE)
+_ADDRESS_PROPERTY = "System.Devices.Aep.DeviceAddress"
 
 
 def _bytes(buffer) -> bytes:
@@ -200,6 +206,27 @@ async def _await(start: Callable[[], Any]):
         _quietly(operation.cancel)
         task.add_done_callback(_consume)
         raise
+
+
+async def _has_service(device_id: str, service_uuids: Sequence[UUID]) -> bool:
+    """Whether Windows' cache says a device has any of `service_uuids`."""
+    bluetooth_id = BluetoothDeviceId.from_id(device_id)
+    for uuid in service_uuids:
+        # bleak found that a selector for a service UUID alone finds nothing,
+        # so each device is checked for each service.
+        selector = (
+            GattDeviceService.get_device_selector_for_bluetooth_device_id_and_uuid(
+                bluetooth_id, uuid, BluetoothCacheMode.CACHED
+            )
+        )
+        found = await _await(
+            lambda selector=selector: DeviceInformation.find_all_async_aqs_filter(
+                selector
+            )
+        )
+        if len(found):
+            return True
+    return False
 
 
 def _failure(result, what: str, connecting: bool = False) -> BluetoothError | None:
@@ -399,6 +426,28 @@ class WinRTBackend(Backend):
         self.emit_scan_error(error_class(f"Scanning stopped: {reason}"))
 
     # Connecting.
+
+    async def connected_peripherals(
+        self, service_uuids: Sequence[UUID]
+    ) -> list[Advertisement]:
+        self._check_radio()
+        # This selector already leaves out Bluetooth Classic devices.
+        selector = BluetoothLEDevice.get_device_selector_from_connection_status(
+            BluetoothConnectionStatus.CONNECTED
+        )
+        devices = await _await(
+            lambda: DeviceInformation.find_all_async(selector, [_ADDRESS_PROPERTY])
+        )
+        found = []
+        for info in devices:
+            # Nearly every peripheral has Generic Attribute, so take it as a match.
+            if set(service_uuids) != {GENERIC_ATTRIBUTE} and not await _has_service(
+                info.id, service_uuids
+            ):
+                continue
+            address = unbox_string(info.properties[_ADDRESS_PROPERTY]).upper()
+            found.append(Advertisement(identifier=address, name=info.name or None))
+        return found
 
     async def connect(
         self, identifier: str, events: ConnectionEvents

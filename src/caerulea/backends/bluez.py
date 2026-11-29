@@ -470,6 +470,22 @@ class BlueZBackend(Backend):
 
     # Connecting.
 
+    async def connected_peripherals(
+        self, service_uuids: Sequence[UUID]
+    ) -> list[Advertisement]:
+        # Once BlueZ has discovered a peripheral's services, its UUIDs include
+        # them, so this matches what bleak and CoreBluetooth match.
+        self._check_adapter()
+        wanted = set(service_uuids)
+        return [
+            Advertisement(identifier=props["Address"], name=props.get("Name"))
+            for props in self._devices.values()
+            if "Address" in props
+            and props.get("Connected")
+            and props.get("ServicesResolved")
+            and not wanted.isdisjoint(normalize_uuid(u) for u in props.get("UUIDs", ()))
+        ]
+
     async def connect(
         self, identifier: str, events: ConnectionEvents
     ) -> BackendConnection:

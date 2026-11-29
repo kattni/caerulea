@@ -158,11 +158,16 @@ def winrt(monkeypatch):
         "winrt.windows": {},
         "winrt.windows.devices": {},
         "winrt.windows.storage": {},
+        "winrt.system": {"unbox_string": str},
         "winrt.windows.devices.bluetooth": {
             "BluetoothAdapter": ns(get_default_async=lambda: Op(adapter)),
             "BluetoothCacheMode": enum.IntEnum(
                 "BluetoothCacheMode", {"CACHED": 0, "UNCACHED": 1}
             ),
+            "BluetoothConnectionStatus": enum.IntEnum(
+                "BluetoothConnectionStatus", {"DISCONNECTED": 0, "CONNECTED": 1}
+            ),
+            "BluetoothDeviceId": None,
             "BluetoothLEDevice": ns(
                 from_bluetooth_address_async=lambda address: Op(DEVICES.get(address))
             ),
@@ -174,6 +179,7 @@ def winrt(monkeypatch):
         "winrt.windows.devices.bluetooth.genericattributeprofile": {
             "GattClientCharacteristicConfigurationDescriptorValue": CCCDValue,
             "GattCommunicationStatus": CommunicationStatus,
+            "GattDeviceService": None,
             "GattSession": ns(
                 from_device_id_async=lambda device_id: Op(DEVICES[device_id].session)
             ),
@@ -183,6 +189,7 @@ def winrt(monkeypatch):
                 {"WRITE_WITH_RESPONSE": 0, "WRITE_WITHOUT_RESPONSE": 1},
             ),
         },
+        "winrt.windows.devices.enumeration": {"DeviceInformation": None},
         "winrt.windows.devices.radios": {
             "RadioState": enum.IntEnum("RadioState", {"UNKNOWN": 0, "ON": 1, "OFF": 2})
         },

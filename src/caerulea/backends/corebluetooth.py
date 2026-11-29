@@ -105,6 +105,12 @@ def _identifier(peripheral) -> str:
     return str(peripheral.identifier.UUIDString)
 
 
+def _cbuuids(uuids: Sequence[UUID]):
+    """An NSArray of CBUUIDs."""
+    CBUUID = ObjCClass("CBUUID")
+    return ns_from_py([CBUUID.UUIDWithString(str(u)) for u in uuids])
+
+
 def _advertisement(peripheral, data, rssi) -> Advertisement:
     def get(key):
         return data.objectForKey(key)
@@ -395,6 +401,24 @@ class CoreBluetoothBackend(Backend):
     async def stop_scan(self) -> None:
         if self._manager is not None:
             self._manager.stopScan()
+
+    async def connected_peripherals(
+        self, service_uuids: Sequence[UUID]
+    ) -> list[Advertisement]:
+        self._check_state()
+        found = []
+        for peripheral in self._manager.retrieveConnectedPeripheralsWithServices(
+            _cbuuids(service_uuids)
+        ):
+            identifier = _identifier(peripheral)
+            self._peripherals[identifier] = peripheral
+            name = peripheral.name
+            found.append(
+                Advertisement(
+                    identifier=identifier, name=None if name is None else str(name)
+                )
+            )
+        return found
 
     def _retrieve(self, identifier: str):
         nsuuid = NSUUID.alloc().initWithUUIDString(identifier)

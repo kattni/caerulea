@@ -258,6 +258,19 @@ async def test_connect_scans_for_an_unknown_address(fake):
         assert conn.name == "TW_WANDBLUE"
 
 
+async def test_connected_peripherals(fake):
+    fake.device.update(
+        Connected=Variant("b", True),
+        ServicesResolved=Variant("b", True),
+        UUIDs=Variant("as", ["00001801-0000-1000-8000-00805f9b34fb", NUS_UUID]),
+    )
+    fake.objects[DEV] = {bluez.DEVICE: fake.device}
+    async with Central(bluez.BlueZBackend()) as central:
+        [adv] = await central.connected_peripherals()
+        assert (adv.identifier, adv.name) == (ADDRESS, "TW_WANDBLUE")
+        assert await central.connected_peripherals(service_uuids=[0x180F]) == []
+
+
 async def test_peripheral_disconnects(fake):
     async with Central(bluez.BlueZBackend()) as central:
         conn = await central.connect(await central.find(name="TW_WANDBLUE", timeout=1))
