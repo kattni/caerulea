@@ -105,9 +105,16 @@ class Backend(abc.ABC):
 
     @abc.abstractmethod
     async def connect(
-        self, identifier: str, events: ConnectionEvents
+        self,
+        identifier: str,
+        events: ConnectionEvents,
+        services: Sequence[UUID] | None = None,
     ) -> BackendConnection:
-        """Connect and discover the whole GATT table before returning.
+        """Connect and discover the GATT table before returning.
+
+        If `services` isn't None, discover only those services. A platform
+        that can't discover selectively discovers them all and leaves out the
+        rest.
 
         Raise `DeviceNotFound` at once if `identifier` isn't valid on this
         platform, and `UnknownDevice` if it is but the OS can't connect to the

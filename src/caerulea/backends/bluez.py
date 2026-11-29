@@ -487,7 +487,10 @@ class BlueZBackend(Backend):
         ]
 
     async def connect(
-        self, identifier: str, events: ConnectionEvents
+        self,
+        identifier: str,
+        events: ConnectionEvents,
+        services: Sequence[UUID] | None = None,
     ) -> BackendConnection:
         self._check_adapter()
         address = identifier.upper()
@@ -498,7 +501,7 @@ class BlueZBackend(Backend):
             raise UnknownDevice(f"BlueZ doesn't know {identifier}")
         if path in self._connections:
             raise ConnectionFailed(f"Already connected or connecting to {identifier}")
-        conn = _Connection(self, path, address, events)
+        conn = _Connection(self, path, address, events, services)
         self._connections[path] = conn
         try:
             await conn.open()
@@ -536,12 +539,19 @@ class _ReadHold:
 
 class _Connection(BackendConnection):
     def __init__(
-        self, backend: BlueZBackend, path: str, address: str, events: ConnectionEvents
+        self,
+        backend: BlueZBackend,
+        path: str,
+        address: str,
+        events: ConnectionEvents,
+        services: Sequence[UUID] | None,
     ):
         self.backend = backend
         self.path = path
         self.address = address
         self._events = events
+        #: The services to keep. BlueZ always discovers every service.
+        self._wanted = None if services is None else set(services)
         #: Resolved when BlueZ has discovered the GATT table; fails if the
         #: connection drops first.
         self._ready: asyncio.Future = backend.loop.create_future()
@@ -595,14 +605,19 @@ class _Connection(BackendConnection):
 
         services: dict[str, Service] = {}
         for path, props in mine(GATT_SERVICE):
+            uuid = normalize_uuid(props["UUID"])
+            if self._wanted is not None and uuid not in self._wanted:
+                continue
             services[path] = Service(
-                normalize_uuid(props["UUID"]),
+                uuid,
                 _handle(path, props),
                 bool(props.get("Primary", True)),
                 native=path,
             )
         characteristics: dict[str, Characteristic] = {}
         for path, props in mine(GATT_CHARACTERISTIC):
+            if "MTU" in props:
+                self.mtu = props["MTU"]
             svc = services.get(props.get("Service", path.rpartition("/")[0]))
             if svc is None:
                 continue
@@ -615,8 +630,6 @@ class _Connection(BackendConnection):
             )
             svc.characteristics.append(ch)
             characteristics[path] = ch
-            if "MTU" in props:
-                self.mtu = props["MTU"]
         for path, props in mine(GATT_DESCRIPTOR):
             ch = characteristics.get(
                 props.get("Characteristic", path.rpartition("/")[0])

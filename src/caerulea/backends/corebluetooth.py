@@ -434,7 +434,10 @@ class CoreBluetoothBackend(Backend):
         raise UnknownDevice(f"This computer hasn't seen {identifier}")
 
     async def connect(
-        self, identifier: str, events: ConnectionEvents
+        self,
+        identifier: str,
+        events: ConnectionEvents,
+        services: Sequence[UUID] | None = None,
     ) -> BackendConnection:
         self._check_state()
         peripheral = self._peripherals.get(identifier) or self._retrieve(identifier)
@@ -449,7 +452,7 @@ class CoreBluetoothBackend(Backend):
         try:
             await waiter
             self._connections[identifier] = conn
-            await conn.discover()
+            await conn.discover(services)
         except BaseException:
             self._connections.pop(identifier, None)
             conn._detach()
@@ -538,9 +541,10 @@ class _Connection(BackendConnection):
 
     # Discovery.
 
-    async def discover(self) -> None:
+    async def discover(self, services: Sequence[UUID] | None) -> None:
         p = self.peripheral
-        await self._wait("services", None, lambda: p.discoverServices(None))
+        wanted = None if services is None else _cbuuids(services)
+        await self._wait("services", None, lambda: p.discoverServices(wanted))
         handles = itertools.count(1)
         services = []
         for s in p.services or []:

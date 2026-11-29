@@ -211,7 +211,11 @@ class Central:
         return await self.backend.connected_peripherals(wanted)
 
     async def connect(
-        self, target: Advertisement | str, *, timeout: float | None = 15.0
+        self,
+        target: Advertisement | str,
+        *,
+        timeout: float | None = 15.0,
+        services: Iterable[UUIDLike] | None = None,
     ) -> Connection:
         """Connect to a peripheral and discover its services.
 
@@ -219,7 +223,16 @@ class Central:
         Apple platforms can only connect to a peripheral they have seen
         advertising, so if the OS doesn't know it yet, this scans for it
         first. The scan counts towards `timeout`, and can't start while
-        another scan is running."""
+        another scan is running.
+
+        `services` limits discovery to the services named, which is quicker
+        on Windows and Apple platforms. `Connection.services` then holds only
+        those of them that the peripheral has."""
+        wanted = None
+        if services is not None:
+            wanted = list(dict.fromkeys(normalize_uuid(u) for u in services))
+            if not wanted:
+                raise ValueError("Give at least one service, or None for all of them")
         await self.open()
         if isinstance(target, Advertisement):
             identifier, name = target.identifier, target.name
@@ -235,7 +248,8 @@ class Central:
         async def attempt() -> BackendConnection:
             try:
                 return await asyncio.wait_for(
-                    self.backend.connect(identifier, conn._events), remaining()
+                    self.backend.connect(identifier, conn._events, services=wanted),
+                    remaining(),
                 )
             except TimeoutError:
                 raise TimeoutError(

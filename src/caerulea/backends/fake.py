@@ -224,7 +224,10 @@ class FakeBackend(Backend):
         ]
 
     async def connect(
-        self, identifier: str, events: ConnectionEvents
+        self,
+        identifier: str,
+        events: ConnectionEvents,
+        services: Sequence[UUID] | None = None,
     ) -> BackendConnection:
         peripheral = next(
             (p for p in self.peripherals if p.identifier.lower() == identifier.lower()),
@@ -235,14 +238,18 @@ class FakeBackend(Backend):
         await asyncio.sleep(self.latency)
         if not peripheral.connectable or not peripheral.advertising:
             raise ConnectionFailed(f"{identifier} is not accepting connections")
-        conn = _FakeConnection(self, peripheral, events)
+        conn = _FakeConnection(self, peripheral, events, services)
         peripheral._connections.append(conn)
         return conn
 
 
 class _FakeConnection(BackendConnection):
     def __init__(
-        self, backend: FakeBackend, peripheral: FakePeripheral, events: ConnectionEvents
+        self,
+        backend: FakeBackend,
+        peripheral: FakePeripheral,
+        events: ConnectionEvents,
+        services: Sequence[UUID] | None,
     ):
         self._backend = backend
         self._peripheral = peripheral
@@ -254,6 +261,8 @@ class _FakeConnection(BackendConnection):
         self.services = []
         handles = itertools.count(1)
         for fs in peripheral.services:
+            if services is not None and fs.uuid not in services:
+                continue
             svc = Service(fs.uuid, next(handles), fs.primary, native=fs)
             for fc in fs.characteristics:
                 ch = Characteristic(

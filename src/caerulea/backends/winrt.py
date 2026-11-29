@@ -450,13 +450,16 @@ class WinRTBackend(Backend):
         return found
 
     async def connect(
-        self, identifier: str, events: ConnectionEvents
+        self,
+        identifier: str,
+        events: ConnectionEvents,
+        services: Sequence[UUID] | None = None,
     ) -> BackendConnection:
         self._check_radio()
         conn = _Connection(self, _parse_address(identifier), identifier.upper(), events)
         self._connections.add(conn)
         try:
-            await conn.open()
+            await conn.open(services)
         except BaseException:
             self._connections.discard(conn)
             raise
@@ -499,7 +502,7 @@ class _Connection(BackendConnection):
             self._tokens.remove(entry)
             _quietly(getattr(entry[0], f"remove_{entry[1]}"), entry[2])
 
-    async def open(self) -> None:
+    async def open(self, services: Sequence[UUID] | None) -> None:
         self._active = self.backend.loop.create_future()
         try:
             device = await self._call(
@@ -521,7 +524,7 @@ class _Connection(BackendConnection):
             )
             self._watch(session, "max_pdu_size_changed", self._on_max_pdu_size_changed)
             session.maintain_connection = True
-            await self._discover()
+            await self._discover(services)
             # No event comes if the session was already active, say because
             # the peripheral is paired and connected.
             if (
@@ -541,19 +544,20 @@ class _Connection(BackendConnection):
             raise
         self._opened = True
 
-    async def _discover(self) -> None:
+    async def _discover(self, wanted: Sequence[UUID] | None) -> None:
         mode = BluetoothCacheMode.UNCACHED
-        while True:  # The first request is what makes Windows connect.
-            result = await self._call(
-                lambda: self._device.get_gatt_services_async(mode)
-            )
-            if result.status != GattCommunicationStatus.UNREACHABLE:
-                break
-            log.debug("%s is unreachable; retrying service discovery", self.identifier)
-            await asyncio.sleep(RETRY_INTERVAL)
-        _check(result, "Discovering services", connecting=True)
-        # Hold every service until release: Windows keeps the link while any is open.
-        self._native_services = list(result.services)
+        device = self._device
+        if wanted is None:
+            requests = [lambda: device.get_gatt_services_async(mode)]
+        else:
+            requests = [
+                lambda uuid=uuid: device.get_gatt_services_for_uuid_async(uuid, mode)
+                for uuid in wanted
+            ]
+        for request in requests:
+            # Hold every service until release: Windows keeps the link while
+            # any is open.
+            self._native_services.extend(await self._services(request))
         services = []
         for s in self._native_services:
             svc = Service(_uuid(s.uuid), s.attribute_handle, True, native=s)
@@ -575,6 +579,15 @@ class _Connection(BackendConnection):
                 svc.characteristics.append(ch)
             services.append(svc)
         self.services = services
+
+    async def _services(self, start: Callable[[], Any]) -> list:
+        while True:  # The first request is what makes Windows connect.
+            result = await self._call(start)
+            if result.status != GattCommunicationStatus.UNREACHABLE:
+                break
+            log.debug("%s is unreachable; retrying service discovery", self.identifier)
+            await asyncio.sleep(RETRY_INTERVAL)
+        return list(_check(result, "Discovering services", connecting=True).services)
 
     async def _children(self, start: Callable[[], Any], field: str, what: str) -> list:
         result = await self._call(start)

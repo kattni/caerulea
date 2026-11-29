@@ -372,14 +372,17 @@ class AndroidBackend(Backend):
             conn._lost(None)
 
     async def connect(
-        self, identifier: str, events: ConnectionEvents
+        self,
+        identifier: str,
+        events: ConnectionEvents,
+        services: Sequence[UUID] | None = None,
     ) -> BackendConnection:
         address = identifier.upper()
         if not BluetoothAdapter.checkBluetoothAddress(address):
             raise DeviceNotFound(f"{identifier} isn't a Bluetooth address")
         device = self._adapter.getRemoteDevice(address)
         for attempt in (1, 2):
-            conn = _Connection(self, device, address, events)
+            conn = _Connection(self, device, address, events, services)
             self._connections.add(conn)
             try:
                 await conn.open()
@@ -468,12 +471,19 @@ def _descriptor_key(descriptor) -> tuple[int, str]:
 
 class _Connection(BackendConnection):
     def __init__(
-        self, backend: AndroidBackend, device, address: str, events: ConnectionEvents
+        self,
+        backend: AndroidBackend,
+        device,
+        address: str,
+        events: ConnectionEvents,
+        services: Sequence[UUID] | None = None,
     ):
         self.backend = backend
         self.device = device
         self.address = address
         self._events = events
+        #: The services to keep. Android always discovers every service.
+        self._wanted = None if services is None else set(services)
         self._gatt = None
         self._connected: asyncio.Future | None = None
         self._pending: tuple[str, object, asyncio.Future] | None = None
@@ -514,8 +524,11 @@ class _Connection(BackendConnection):
     def _build_model(self) -> None:
         services = []
         for s in _items(self._gatt.getServices()):
+            uuid = _uuid(s.getUuid())
+            if self._wanted is not None and uuid not in self._wanted:
+                continue
             svc = Service(
-                _uuid(s.getUuid()),
+                uuid,
                 s.getInstanceId(),
                 s.getType() == BluetoothGattService.SERVICE_TYPE_PRIMARY,
                 native=s,

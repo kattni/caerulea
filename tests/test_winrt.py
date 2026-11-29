@@ -10,7 +10,7 @@ import uuid
 
 import pytest
 
-from caerulea import Central, Properties
+from caerulea import Central, Properties, normalize_uuid
 from caerulea.uuids import CCCD
 
 SERVICE = uuid.UUID("6e400001-b5a3-f393-e0a9-e50e24dcca9e")
@@ -141,6 +141,9 @@ class Device(WinRTObject):
 
     def get_gatt_services_async(self, mode):
         return Op(ok(services=self.services))
+
+    def get_gatt_services_for_uuid_async(self, uuid, mode):
+        return Op(ok(services=[s for s in self.services if s.uuid == uuid]))
 
     def close(self):
         self.closed = True
@@ -273,3 +276,21 @@ async def test_connect_notify_disconnect(winrt):
         await conn.disconnect()
         assert not conn.is_connected and conn.disconnect_error is None
         assert device.closed and service.closed and device.session.closed
+
+
+async def test_connect_discovers_only_the_services_asked_for(winrt):
+    Device(
+        ADDRESS,
+        [
+            ns(
+                uuid=uuid,
+                attribute_handle=handle,
+                get_characteristics_async=lambda mode: Op(ok(characteristics=[])),
+                close=lambda: None,
+            )
+            for uuid, handle in ((normalize_uuid(0x180F), 1), (SERVICE, 10))
+        ],
+    )
+    async with Central(winrt.WinRTBackend()) as central:
+        conn = await central.connect("AA:BB:CC:DD:EE:FF", services=[SERVICE])
+        assert [s.uuid for s in conn.services] == [SERVICE]
