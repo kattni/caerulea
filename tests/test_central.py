@@ -90,3 +90,14 @@ async def test_duplicate_uuid_needs_a_service():
         with pytest.raises(AttributeNotFound):
             conn.characteristic(RX)
         assert await conn.read(conn.characteristic(RX, service=0x180F)) == b"other"
+
+
+async def test_pair_and_unpair():
+    wand = make_wand()
+    async with Central(FakeBackend([wand])) as central:
+        conn = await central.connect(wand.identifier, pair=True)
+        assert wand.paired
+        await conn.unpair()
+        assert not wand.paired
+        assert not conn.is_connected
+        assert conn.disconnect_error is None

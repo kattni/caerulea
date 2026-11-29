@@ -215,6 +215,7 @@ class Central:
         target: Advertisement | str,
         *,
         timeout: float | None = 15.0,
+        pair: bool = False,
         services: Iterable[UUIDLike] | None = None,
     ) -> Connection:
         """Connect to a peripheral and discover its services.
@@ -224,6 +225,11 @@ class Central:
         advertising, so if the OS doesn't know it yet, this scans for it
         first. The scan counts towards `timeout`, and can't start while
         another scan is running.
+
+        `pair=True` pairs before discovering services, unless already paired,
+        for peripherals that hide or refuse them until then. `timeout` covers
+        pairing too. Apple platforms ignore it, since they pair on demand: see
+        `Connection.pair()`.
 
         `services` limits discovery to the services named, which is quicker
         on Windows and Apple platforms. `Connection.services` then holds only
@@ -248,7 +254,9 @@ class Central:
         async def attempt() -> BackendConnection:
             try:
                 return await asyncio.wait_for(
-                    self.backend.connect(identifier, conn._events, services=wanted),
+                    self.backend.connect(
+                        identifier, conn._events, pair=pair, services=wanted
+                    ),
                     remaining(),
                 )
             except TimeoutError:
@@ -572,6 +580,37 @@ class Connection:
                 f"({ch.properties.describe()})"
             )
         return Subscription(self, ch, max_queued)
+
+    async def pair(self, *, timeout: float | None = 60.0) -> None:
+        """Pair (bond) with the peripheral, unless already paired.
+
+        Where pairing needs the user, the OS asks: Android shows its own
+        dialog, and on Linux the desktop's Bluetooth agent prompts for any
+        passkey. On Windows only pairing that needs no input ("Just Works")
+        is supported. Raises `PairingFailed` if pairing fails or is refused.
+
+        Apple platforms have no pairing call, so this raises
+        `NotImplementedError` there. They pair on demand instead, the first
+        time an encrypted characteristic is read or written."""
+        backend = self._require()
+        await self._run("Pairing", backend.pair, timeout=timeout)
+
+    async def unpair(self, *, timeout: float | None = 10.0) -> None:
+        """Remove the pairing with the peripheral. This also disconnects, and
+        any operation in flight fails with `NotConnected`.
+
+        On Linux, BlueZ forgets the peripheral too, so scan for it again
+        before reconnecting. Android lets only the user remove a pairing, in
+        Bluetooth settings, and Apple platforms have no pairing call, so this
+        raises `NotImplementedError` on both."""
+        backend = self._require()
+        try:
+            await asyncio.wait_for(backend.unpair(), timeout)
+        except TimeoutError:
+            raise TimeoutError(
+                f"Unpairing from {self.identifier} timed out after {timeout}s"
+            ) from None
+        await self.disconnect()  # In case the backend didn't report it.
 
     async def disconnect(self, *, timeout: float = 5.0) -> None:
         """Disconnect. Any operation in flight fails with `NotConnected`."""

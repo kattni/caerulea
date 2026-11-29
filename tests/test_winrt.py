@@ -28,6 +28,18 @@ CCCDValue = enum.IntEnum(
     {"NONE": 0, "NOTIFY": 1, "INDICATE": 2},
 )
 ScanningMode = enum.IntEnum("BluetoothLEScanningMode", {"PASSIVE": 0, "ACTIVE": 1})
+PairingKinds = enum.IntFlag("DevicePairingKinds", {"NONE": 0, "CONFIRM_ONLY": 1})
+ProtectionLevel = enum.IntEnum(
+    "DevicePairingProtectionLevel",
+    {"DEFAULT": 0, "NONE": 1, "ENCRYPTION": 2, "ENCRYPTION_AND_AUTHENTICATION": 3},
+)
+PairingStatus = enum.IntEnum(
+    "DevicePairingResultStatus",
+    {"PAIRED": 0, "ALREADY_PAIRED": 2, "PROTECTION_LEVEL_COULD_NOT_BE_MET": 7},
+)
+UnpairingStatus = enum.IntEnum(
+    "DeviceUnpairingResultStatus", {"UNPAIRED": 0, "ALREADY_UNPAIRED": 1}
+)
 
 DEVICES = {}
 WATCHERS = []
@@ -130,13 +142,46 @@ class Session(WinRTObject):
         self.closed = True
 
 
+class CustomPairing(WinRTObject):
+    """A "Just Works" peripheral, which can't meet authenticated protection."""
+
+    def __init__(self, pairing):
+        self.pairing = pairing
+        self.accepted = False
+
+    def pair_with_protection_level_async(self, kind, level):
+        if level == ProtectionLevel.ENCRYPTION_AND_AUTHENTICATION:
+            return Op(ns(status=PairingStatus.PROTECTION_LEVEL_COULD_NOT_BE_MET))
+        accept = lambda: setattr(self, "accepted", True)  # noqa: E731
+        self.fire("pairing_requested", ns(pairing_kind=kind, accept=accept))
+        self.pairing.is_paired = self.accepted
+        return Op(ns(status=PairingStatus.PAIRED))
+
+
+class Pairing:
+    def __init__(self, session):
+        self.session = session
+        self.is_paired = False
+        self.can_pair = True
+        self.custom = CustomPairing(self)
+
+    def unpair_async(self):
+        self.is_paired = False
+        self.session.session_status = SessionStatus.CLOSED  # Windows drops the link.
+        self.session.fire(
+            "session_status_changed", ns(status=SessionStatus.CLOSED, error=0)
+        )
+        return Op(ns(status=UnpairingStatus.UNPAIRED))
+
+
 class Device(WinRTObject):
     closed = False
 
     def __init__(self, address, services):
-        self.bluetooth_device_id = address
+        self.bluetooth_device_id = self.device_id = address
         self.services = services
         self.session = Session()
+        self.pairing = Pairing(self.session)
         DEVICES[address] = self
 
     def get_gatt_services_async(self, mode):
@@ -195,7 +240,17 @@ def winrt(monkeypatch):
                 {"WRITE_WITH_RESPONSE": 0, "WRITE_WITHOUT_RESPONSE": 1},
             ),
         },
-        "winrt.windows.devices.enumeration": {"DeviceInformation": None},
+        "winrt.windows.devices.enumeration": {
+            "DeviceInformation": ns(
+                create_from_id_async=lambda device_id: Op(
+                    ns(pairing=DEVICES[device_id].pairing)
+                )
+            ),
+            "DevicePairingKinds": PairingKinds,
+            "DevicePairingProtectionLevel": ProtectionLevel,
+            "DevicePairingResultStatus": PairingStatus,
+            "DeviceUnpairingResultStatus": UnpairingStatus,
+        },
         "winrt.windows.devices.radios": {
             "RadioState": enum.IntEnum("RadioState", {"UNKNOWN": 0, "ON": 1, "OFF": 2})
         },
@@ -279,6 +334,18 @@ async def test_connect_notify_disconnect(winrt):
         await conn.disconnect()
         assert not conn.is_connected and conn.disconnect_error is None
         assert device.closed and service.closed and device.session.closed
+
+
+async def test_pair_and_unpair(winrt):
+    device = Device(ADDRESS, [])
+    async with Central(winrt.WinRTBackend()) as central:
+        conn = await central.connect("AA:BB:CC:DD:EE:FF", pair=True)
+        assert device.pairing.custom.accepted
+        assert device.pairing.is_paired
+        await conn.unpair()
+        assert not device.pairing.is_paired
+        assert device.closed
+        assert conn.disconnect_error is None
 
 
 async def test_connect_discovers_only_the_services_asked_for(winrt):
