@@ -11,6 +11,10 @@ granted. Only the Activity hears the user's answer, so in a Toga app the
 request goes through Toga; anywhere else, pass `request_permissions=`.
 
 Peripherals are identified by MAC address.
+
+Pairing shows Android's own pairing dialog when the peripheral needs the
+user. Android has no public call to remove a pairing, so `unpair()` isn't
+supported; the user can remove it in Bluetooth settings.
 """
 
 from __future__ import annotations
@@ -28,7 +32,7 @@ from android.bluetooth import (
     BluetoothManager,
 )
 from android.bluetooth.le import ScanFilter, ScanSettings
-from android.content import Context
+from android.content import Context, IntentFilter
 from android.content.pm import PackageManager
 from android.os import Build, ParcelUuid
 from java import cast
@@ -42,6 +46,7 @@ from ..errors import (
     DeviceNotFound,
     GattError,
     NotConnected,
+    PairingFailed,
     PermissionDenied,
 )
 from ..model import Advertisement, Characteristic, Descriptor, Properties, Service
@@ -55,6 +60,7 @@ SDK = Build.VERSION.SDK_INT
 GATT_SUCCESS = 0
 GATT_ERROR = 133
 STATE_DISCONNECTED, STATE_CONNECTED = 0, 2
+BOND_NONE, BOND_BONDING, BOND_BONDED = 10, 11, 12
 WRITE_TYPE_NO_RESPONSE, WRITE_TYPE_DEFAULT = 1, 2
 NO_TX_POWER = -2147483648  # ScanRecord's Integer.MIN_VALUE for "absent".
 
@@ -310,7 +316,7 @@ class AndroidBackend(Backend):
     # Connecting.
 
     async def connect(
-        self, identifier: str, events: ConnectionEvents
+        self, identifier: str, events: ConnectionEvents, pair: bool = False
     ) -> BackendConnection:
         address = identifier.upper()
         if not BluetoothAdapter.checkBluetoothAddress(address):
@@ -320,7 +326,7 @@ class AndroidBackend(Backend):
             conn = _Connection(self, device, address, events)
             self._connections.add(conn)
             try:
-                await conn.open()
+                await conn.open(pair)
                 return conn
             except ConnectionFailed as exc:
                 self._connections.discard(conn)
@@ -397,6 +403,23 @@ class _GattHandler:
         self._post(self.conn._done, "mtu", None, status, mtu)
 
 
+class _BondHandler:
+    """Receives `ACTION_BOND_STATE_CHANGED` broadcasts, on the main thread."""
+
+    def __init__(self, conn: _Connection):
+        self.conn = conn
+
+    @_guarded
+    def bond_state_changed(self, intent) -> None:
+        device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+        if device is None:
+            return
+        if str(cast(BluetoothDevice, device).getAddress()).upper() != self.conn.address:
+            return
+        state = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BOND_NONE)
+        self.conn.backend.post(self.conn._bond_state_changed, state)
+
+
 def _descriptor_key(descriptor) -> tuple[int, str]:
     # BluetoothGattDescriptor's instance ID isn't public API.
     return descriptor.getCharacteristic().getInstanceId(), str(
@@ -424,7 +447,7 @@ class _Connection(BackendConnection):
         self.services = []
         self.mtu = 23
 
-    async def open(self) -> None:
+    async def open(self, pair: bool) -> None:
         loop = self.backend.loop
         self._connected = loop.create_future()
         callback = self.backend._proxies.CaeruleaGattCallback(_GattHandler(self))
@@ -435,6 +458,8 @@ class _Connection(BackendConnection):
             raise ConnectionFailed(f"Android refused to connect to {self.address}")
         try:
             await self._connected
+            if pair:
+                await self.pair()
             await self._wait("services", None, self._gatt.discoverServices)
             self._build_model()
             try:
@@ -626,6 +651,56 @@ class _Connection(BackendConnection):
         else:
             value = b"\x02\x00"
         await self._write_descriptor(cccd, value)
+
+    # Pairing.
+
+    async def pair(self) -> None:
+        if self._closed:
+            raise NotConnected(f"{self.address} is disconnected")
+        context = self.backend._context
+        receiver = self.backend._proxies.CaeruleaBondReceiver(_BondHandler(self))
+        intents = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+        if SDK >= 33:
+            # Bluetooth's broadcasts don't come from the system's own process,
+            # so only an exported receiver hears them.
+            context.registerReceiver(receiver, intents, Context.RECEIVER_EXPORTED)
+        else:
+            context.registerReceiver(receiver, intents)
+        # Pairing takes the pending slot, so a disconnection fails it.
+        future = self.backend.loop.create_future()
+        self._pending = ("bond", None, future)
+        try:
+            # Checked after registering, so a change in between isn't missed.
+            state = self.device.getBondState()
+            if state == BOND_BONDED:
+                return
+            # If it's already BOND_BONDING, wait for that to finish.
+            if state == BOND_NONE and not self.device.createBond():
+                raise PairingFailed(
+                    f"Android couldn't start pairing with {self.address}"
+                )
+            await future
+        finally:
+            if self._pending is not None and self._pending[2] is future:
+                self._pending = None
+            context.unregisterReceiver(receiver)
+
+    def _bond_state_changed(self, state: int) -> None:
+        pending = self._pending
+        if pending is None or pending[0] != "bond" or pending[2].done():
+            return
+        if state == BOND_BONDED:
+            pending[2].set_result(None)
+        elif state == BOND_NONE:
+            pending[2].set_exception(
+                PairingFailed(f"Pairing with {self.address} failed or was refused")
+            )
+
+    async def unpair(self) -> None:
+        raise NotImplementedError(
+            "Android doesn't let apps remove a pairing; the user can remove it in "
+            "Bluetooth settings"
+        )
 
     async def disconnect(self) -> None:
         if self._gatt is None or self._closed:
