@@ -527,10 +527,12 @@ class Connection:
         `is_notification` matters only on Apple platforms, where CoreBluetooth
         reports read results and notifications the same way. While a read of
         this characteristic is in flight, the first value to arrive is taken as
-        its result, even if it was a notification. If the two can be told apart
-        by their contents, pass a function that returns True for a
-        notification, and those values come here instead of ending the read.
-        If it returns True for the read's real result, the read times out.
+        its result, even if it was a notification. Likewise, after a read times
+        out or is cancelled, the first value to arrive is taken as its late
+        reply and dropped. If the two can be told apart by their contents, pass
+        a function that returns True for a notification, and those values come
+        here instead of being taken as a read's reply. If it returns True for
+        the read's real result, the read times out.
         Other platforms tell the two apart themselves and never call it."""
         ch = self._char(characteristic)
         if not ch.properties & (Properties.NOTIFY | Properties.INDICATE):
