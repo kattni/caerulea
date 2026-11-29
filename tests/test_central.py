@@ -1,13 +1,16 @@
 import asyncio
+import dataclasses
 import uuid
 
 import pytest
 
 from caerulea import (
+    AttErrorCode,
     AttributeNotFound,
     Central,
     ConnectionFailed,
     DeviceNotFound,
+    GattError,
     NotConnected,
     Properties,
     normalize_uuid,
@@ -101,3 +104,29 @@ async def test_pair_and_unpair():
         assert not wand.paired
         assert not conn.is_connected
         assert conn.disconnect_error is None
+
+
+async def test_lookup_by_handle():
+    async with Central(FakeBackend([make_wand()])) as central:
+        conn = await central.connect("AA:BB:CC:DD:EE:FF")
+        rx = conn.characteristic(RX)
+        cccd = conn.characteristic(TX).descriptor(0x2902)
+        assert conn.service_by_handle(rx.service.handle) is rx.service
+        assert conn.characteristic_by_handle(rx.handle) is rx
+        assert conn.descriptor_by_handle(cccd.handle) is cccd
+        with pytest.raises(AttributeNotFound):
+            conn.characteristic_by_handle(cccd.handle)
+
+
+def test_att_error_code_accepts_unnamed_codes():
+    error = GattError("Writing", AttErrorCode(0x80))
+    assert error.status == 0x80
+    assert str(error) == "Writing (ATT error 0x80, application error 0x80)"
+
+
+def test_advertisement_native_is_not_compared_or_shown():
+    wand = make_wand()
+    adv = wand.advertisement()
+    assert adv.native is wand
+    assert adv == dataclasses.replace(adv, native=None)
+    assert "native" not in repr(adv)

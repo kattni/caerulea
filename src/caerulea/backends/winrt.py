@@ -98,6 +98,7 @@ from winrt.windows.storage.streams import Buffer
 
 from ..errors import (
     AdapterUnavailable,
+    AttErrorCode,
     BluetoothError,
     ConnectionFailed,
     DeviceNotFound,
@@ -257,18 +258,21 @@ def _failure(result, what: str, connecting: bool = False) -> BluetoothError | No
     if status == GattCommunicationStatus.ACCESS_DENIED:
         return PermissionDenied(f"{what}: Windows denied access to the peripheral")
     code = (
-        result.protocol_error
+        AttErrorCode(result.protocol_error)
         if status == GattCommunicationStatus.PROTOCOL_ERROR
+        and result.protocol_error is not None
         else None
     )
     if status == GattCommunicationStatus.UNREACHABLE:
         message = f"{what} failed: the peripheral is unreachable"
     elif code is not None:
-        message = f"{what} failed with an ATT error"
+        message = f"{what} failed"
     else:
         message = f"{what} failed (GattCommunicationStatus {int(status)})"
     if connecting:
-        return ConnectionFailed(message if code is None else f"{message} ({code:#04x})")
+        return ConnectionFailed(
+            message if code is None else f"{message} with ATT error {code:#04x}"
+        )
     return GattError(message, code)
 
 
@@ -304,6 +308,7 @@ def _packet(args) -> tuple[bool, Advertisement]:
         service_data=service_data,
         tx_power=tx_power,
         connectable=_CONNECTABLE.get(kind),
+        native=args,
     )
 
 

@@ -37,6 +37,20 @@ class Advertisement:
     `identifier` is what the platform uses to address the peripheral: a MAC
     address on Android, Linux and Windows, and a per-host UUID on Apple
     platforms, where MAC addresses are hidden.
+
+    `native` is what the platform reported, for anything caerulea doesn't
+    decode. It isn't part of equality or the repr. Its type depends on the
+    backend, and may change between releases:
+
+    * BlueZ: a `(path, properties)` tuple: the D-Bus object path of the
+      `org.bluez.Device1`, and a copy of its properties when this was reported.
+    * WinRT: the `BluetoothLEAdvertisementReceivedEventArgs` of this packet.
+      Scan responses are merged with the advertisement they answer, so some
+      fields may have come from the other packet.
+    * CoreBluetooth: a `(CBPeripheral, NSDictionary)` tuple: the peripheral and
+      its advertisement data.
+    * Android: the `android.bluetooth.le.ScanResult`.
+    * The fake backend: the `FakePeripheral`.
     """
 
     identifier: str
@@ -47,6 +61,7 @@ class Advertisement:
     service_data: dict[UUID, bytes] = field(default_factory=dict)
     tx_power: int | None = None
     connectable: bool | None = None
+    native: Any = field(default=None, repr=False, compare=False)
 
 
 def _find(items, uuid: UUIDLike, kind: str, where: str):
@@ -63,9 +78,15 @@ def _find(items, uuid: UUIDLike, kind: str, where: str):
 
 
 # GATT objects compare by identity: a peripheral may legitimately expose two
-# characteristics with the same UUID. `handle` is unique within a connection
-# (the ATT handle where the platform exposes it, otherwise a counter), and
-# `native` is the backend's own object.
+# characteristics with the same UUID. `native` is the backend's own object.
+#
+# `handle` is unique among a connection's services, characteristics or
+# descriptors. On BlueZ and WinRT it is the ATT handle. CoreBluetooth hides
+# ATT handles, so the CoreBluetooth backend numbers attributes in discovery
+# order. Android exposes instance IDs for services and characteristics, which
+# aren't documented to be ATT handles, and the Android backend numbers each
+# characteristic's descriptors after it. On those two platforms, don't expect a
+# handle to match the peripheral's ATT handle.
 
 
 @dataclass(eq=False)
