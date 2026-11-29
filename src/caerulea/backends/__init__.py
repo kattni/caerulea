@@ -14,6 +14,10 @@ def default_backend() -> Backend:
         from .android import AndroidBackend
 
         return AndroidBackend()
+    if sys.platform == "win32":
+        from .winrt import WinRTBackend
+
+        return WinRTBackend()
     if sys.platform in ("darwin", "ios"):
         from .corebluetooth import CoreBluetoothBackend
 
@@ -23,6 +27,6 @@ def default_backend() -> Backend:
 
         return BlueZBackend()
     raise NotImplementedError(
-        f"caerulea has no backend for {sys.platform!r} yet. WinRT (Windows) is "
-        "planned; pass backend=FakeBackend(...) to test without hardware."
+        f"caerulea has no backend for {sys.platform!r}; "
+        "pass backend=FakeBackend(...) to test without hardware."
     )

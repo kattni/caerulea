@@ -10,6 +10,14 @@ readme = "README.md"
 license = "BSD-3-Clause"
 requires-python = ">=3.11"
 dependencies = [
+    "winrt-runtime>=4.1; sys_platform == 'win32'",
+    "winrt-Windows.Devices.Bluetooth>=4!10.0.28000.2957; sys_platform == 'win32'",
+    "winrt-Windows.Devices.Bluetooth.Advertisement>=4!10.0.28000.2957; sys_platform == 'win32'",
+    "winrt-Windows.Devices.Bluetooth.GenericAttributeProfile>=4!10.0.28000.2957; sys_platform == 'win32'",
+    "winrt-Windows.Devices.Radios>=4!10.0.28000.2957; sys_platform == 'win32'",
+    "winrt-Windows.Foundation>=4!10.0.28000.2957; sys_platform == 'win32'",
+    "winrt-Windows.Foundation.Collections>=4!10.0.28000.2957; sys_platform == 'win32'",
+    "winrt-Windows.Storage.Streams>=4!10.0.28000.2957; sys_platform == 'win32'",
     "rubicon-objc>=0.5; sys_platform == 'darwin' or sys_platform == 'ios'",
     "dbus-fast>=5; sys_platform == 'linux'",
 ]
