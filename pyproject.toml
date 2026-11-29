@@ -1,14 +1,54 @@
 [build-system]
-requires = ["setuptools>=77"]
+requires = [
+    "setuptools==84.2.1",
+    "setuptools_scm==10.3.4",
+]
 build-backend = "setuptools.build_meta"
 
 [project]
+dynamic = ["version"]
 name = "caerulea"
-version = "0.1.0.dev0"
 description = "An asyncio Bluetooth Low Energy central library with backends for every platform, Android included."
 readme = "README.md"
+requires-python = ">= 3.11"
 license = "BSD-3-Clause"
-requires-python = ">=3.11"
+license-files = [
+    "LICENSE",
+]
+authors = [
+    {name = "Kattni"},
+]
+keywords = [
+    "bluetooth",
+    "ble",
+    "bluetooth low energy",
+    "asyncio",
+    "gatt",
+    "android",
+    "ios",
+    "macos",
+    "linux",
+    "windows",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "Operating System :: Android",
+    "Operating System :: iOS",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Software Development :: Libraries",
+    "Topic :: System :: Hardware",
+]
 dependencies = [
     "winrt-runtime>=4.1; sys_platform == 'win32'",
     "winrt-Windows.Devices.Bluetooth>=4!10.0.28000.2957; sys_platform == 'win32'",
@@ -22,19 +62,119 @@ dependencies = [
     "dbus-fast>=5; sys_platform == 'linux'",
 ]
 
-[project.optional-dependencies]
-dev = [
-    "pytest>=8",
-    "pytest-asyncio>=0.24",
-]
+[project.urls]
+Homepage = "https://github.com/kattni/caerulea"
+Tracker = "https://github.com/kattni/caerulea/issues"
+Source = "https://github.com/kattni/caerulea"
+Changelog = "https://github.com/kattni/caerulea/blob/main/CHANGELOG.md"
 
 [project.scripts]
 caerulea = "caerulea.__main__:main"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[dependency-groups]
+pre-commit = [
+    "pre-commit == 4.7.0",
+]
+
+setuptools-scm = [
+    "setuptools_scm == 10.3.4",
+]
+
+towncrier = [
+    "towncrier == 26.9.0",
+]
+
+tox-uv = [
+    "tox-uv == 1.37.10",
+]
+
+test = [
+    "coverage[toml] == 7.17.5",
+    "pytest == 9.2.0",
+    "pytest-asyncio == 1.5.0",
+]
+
+dev = [
+    {include-group = "pre-commit"},
+    {include-group = "setuptools-scm"},
+    {include-group = "test"},
+    {include-group = "towncrier"},
+    {include-group = "tox-uv"},
+]
+
+[tool.codespell]
+skip = ".git,*.pdf,*.svg"
+ignore-words-list = "re-use"
+
+[tool.coverage.run]
+parallel = true
+branch = true
+relative_files = true
+source_pkgs = ["caerulea"]
+
+[tool.coverage.paths]
+source = [
+    "src",
+    "**/site-packages",
+]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+skip_empty = true
+precision = 1
+exclude_lines = [
+    "pragma: no cover",
+    "@(abc\\.)?abstractmethod",
+    "NotImplementedError\\(\\)",
+    "if TYPE_CHECKING:",
+]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+filterwarnings = [
+    "error",
+]
+
+[tool.ruff.lint]
+# In addition to the default rules, these additional rules will be used:
+extend-select = [
+    "E",      # pycodestyle
+    "W",      # pycodestyle
+    "F",      # pyflakes
+    "UP",     # pyupgrade
+    "B",      # flake8-bugbear
+    "YTT",    # flake8-2020
+    "ASYNC",  # flake8-async
+    "C4",     # flake8-comprehensions
+    "I",      # isort
+    # The SIM rules are *very* opinionated, and don't necessarily make for better code.
+    # They may be worth occasionally turning on just to see if something could actually
+    # use improvement.
+    # "SIM",    # flake8-simplify
+]
+ignore = [
+    # caerulea's API takes `timeout=` arguments by design.
+    "ASYNC109",
+]
+
+[tool.setuptools_scm]
+# To enable SCM versioning, we need an empty tool configuration for setuptools_scm
+
+[tool.towncrier]
+directory = "changes"
+package = "caerulea"
+package_dir = "src"
+filename = "CHANGELOG.md"
+title_format = "## {version} ({project_date})"
+issue_format = "[#{issue}](https://github.com/kattni/caerulea/issues/{issue})"
+template = "changes/template.md"
+type = [
+    { directory = "feature", name = "Features", showcontent = true },
+    { directory = "bugfix", name = "Bugfixes", showcontent = true },
+    { directory = "removal", name = "Backward Incompatible Changes", showcontent = true },
+    { directory = "doc", name = "Documentation", showcontent = true },
+    { directory = "misc", name = "Misc", showcontent = false },
+]

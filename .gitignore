@@ -3,5 +3,11 @@ __pycache__/
 build/
 dist/
 .venv/
+venv*/
+.tox/
 .pytest_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
 .DS_Store

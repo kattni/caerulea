@@ -1,0 +1,8 @@
+rules:
+  unpinned-uses:
+    config:
+      # Allow BeeWare's shared workflows to be referenced by branch rather than by
+      # commit hash, as BeeWare's own projects do, so they're always the most recent
+      # versions.
+      policies:
+        beeware/*: ref-pin
