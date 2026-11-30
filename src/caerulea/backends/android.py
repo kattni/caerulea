@@ -63,6 +63,7 @@ GATT_SUCCESS = 0
 GATT_ERROR = 133
 STATE_DISCONNECTED, STATE_CONNECTED = 0, 2
 BOND_NONE, BOND_BONDING, BOND_BONDED = 10, 11, 12
+ADAPTER_ON = 12  # BluetoothAdapter.STATE_ON
 #: GATT_INSUFFICIENT_AUTHENTICATION, GATT_INSUFFICIENT_ENCRYPTION and
 #: GATT_AUTH_FAIL. From a peripheral this device was paired with when it
 #: connected, they mean the peripheral no longer has the pairing.
@@ -144,6 +145,17 @@ def _default_context():
     return cast(AndroidPlatform, Python.getPlatform()).getApplication()
 
 
+def _register_receiver(context, receiver, action: str) -> None:
+    """Have `receiver` hear Bluetooth's `action` broadcasts."""
+    intents = IntentFilter(action)
+    if SDK >= 33:
+        # Some of Bluetooth's broadcasts don't come from the system's own
+        # process, so only an exported receiver hears them.
+        context.registerReceiver(receiver, intents, Context.RECEIVER_EXPORTED)
+    else:
+        context.registerReceiver(receiver, intents)
+
+
 def _toga_permission_requester() -> PermissionRequester | None:
     """Request permissions through the running Toga app, if there is one."""
     try:
@@ -219,7 +231,8 @@ def _advertisement(result) -> Advertisement:
 
 
 class _ScanHandler:
-    """Receives `ScanCallback` events on a Binder thread."""
+    """Receives `ScanCallback` events on a Binder thread, and
+    `ACTION_STATE_CHANGED` broadcasts on the main thread."""
 
     def __init__(self, backend: AndroidBackend):
         self.backend = backend
@@ -234,6 +247,14 @@ class _ScanHandler:
         self.backend.post(
             self.backend.emit_scan_error, BluetoothError(f"Scanning failed: {reason}")
         )
+
+    @_guarded
+    def adapter_state_changed(self, intent) -> None:
+        if intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, ADAPTER_ON) != ADAPTER_ON:
+            self.backend.post(
+                self.backend.emit_scan_error,
+                AdapterUnavailable("Bluetooth was turned off"),
+            )
 
 
 class AndroidBackend(Backend):
@@ -252,6 +273,7 @@ class AndroidBackend(Backend):
         self._adapter = None
         self._scanner = None
         self._scan_callback = None
+        self._adapter_receiver = None
         self._proxies = None
         self._connections: set[_Connection] = set()
 
@@ -345,11 +367,22 @@ class AndroidBackend(Backend):
         if SDK >= 26 and self._adapter.isLeExtendedAdvertisingSupported():
             builder.setLegacy(False).setPhy(ScanSettings.PHY_LE_ALL_SUPPORTED)
         settings = builder.build()
+        handler = _ScanHandler(self)
         self._scanner = scanner
-        self._scan_callback = self._proxies.CaeruleaScanCallback(_ScanHandler(self))
+        self._scan_callback = self._proxies.CaeruleaScanCallback(handler)
+        # Android stops scans when Bluetooth turns off without telling them,
+        # so listen for that, from before the scan starts.
+        receiver = self._proxies.CaeruleaAdapterStateReceiver(handler)
+        _register_receiver(
+            self._context, receiver, BluetoothAdapter.ACTION_STATE_CHANGED
+        )
+        self._adapter_receiver = receiver
         scanner.startScan(filters, settings, self._scan_callback)
 
     async def stop_scan(self) -> None:
+        if self._adapter_receiver is not None:
+            self._context.unregisterReceiver(self._adapter_receiver)
+            self._adapter_receiver = None
         if self._scanner is not None and self._scan_callback is not None:
             # stopScan() throws if Bluetooth was turned off meanwhile.
             try:
@@ -407,6 +440,8 @@ class AndroidBackend(Backend):
         pair: bool = False,
         services: Sequence[UUID] | None = None,
     ) -> BackendConnection:
+        if not self._adapter.isEnabled():
+            raise AdapterUnavailable("Bluetooth is turned off")
         address = identifier.upper()
         if not BluetoothAdapter.checkBluetoothAddress(address):
             raise DeviceNotFound(f"{identifier} isn't a Bluetooth address")
@@ -805,15 +840,10 @@ class _Connection(BackendConnection):
     # Pairing.
 
     def _watch_bond(self) -> None:
-        context = self.backend._context
         receiver = self.backend._proxies.CaeruleaBondReceiver(_BondHandler(self))
-        intents = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
-        if SDK >= 33:
-            # Bluetooth's broadcasts don't come from the system's own process,
-            # so only an exported receiver hears them.
-            context.registerReceiver(receiver, intents, Context.RECEIVER_EXPORTED)
-        else:
-            context.registerReceiver(receiver, intents)
+        _register_receiver(
+            self.backend._context, receiver, BluetoothDevice.ACTION_BOND_STATE_CHANGED
+        )
         self._bond_receiver = receiver
 
     async def pair(self) -> None:

@@ -97,3 +97,13 @@ class CaeruleaBondReceiver(static_proxy(BroadcastReceiver)):
     @Override(jvoid, [Context, Intent])
     def onReceive(self, context, intent):
         self.handler.bond_state_changed(intent)
+
+
+class CaeruleaAdapterStateReceiver(static_proxy(BroadcastReceiver)):
+    def __init__(self, handler):
+        self.handler = handler
+        super().__init__()
+
+    @Override(jvoid, [Context, Intent])
+    def onReceive(self, context, intent):
+        self.handler.adapter_state_changed(intent)

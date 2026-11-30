@@ -762,10 +762,16 @@ class Connection:
         *,
         max_queued: int = 1024,
         is_notification: Callable[[bytes], bool] | None = None,
+        timeout: float | None = 10.0,
     ) -> Subscription:
         """Receive notifications or indications. Use the result as an async
         context manager; it is an async iterator of `bytes` payloads that ends
         when the connection closes.
+
+        Entering it turns notifications on, and raises `TimeoutError` if that
+        takes longer than `timeout` seconds. `None` waits as long as it takes.
+        On Apple platforms, a peripheral that needs pairing can make the OS
+        ask the user to pair right then, so give them longer than the default.
 
         `is_notification` matters only on Apple platforms, where CoreBluetooth
         reports read results and notifications the same way. While a read of
@@ -781,7 +787,7 @@ class Connection:
                 f"{describe_uuid(ch.uuid)} cannot notify or indicate "
                 f"({ch.properties.describe()})"
             )
-        return Subscription(self, ch, max_queued, is_notification)
+        return Subscription(self, ch, max_queued, is_notification, timeout=timeout)
 
     async def pair(self, *, timeout: float | None = 60.0) -> None:
         """Pair (bond) with the peripheral, unless already paired.
@@ -972,9 +978,13 @@ class Subscription:
         characteristic: Characteristic,
         max_queued: int,
         is_notification: Callable[[bytes], bool] | None = None,
+        *,
+        timeout: float | None = 10.0,
     ):
         self.connection = connection
         self.characteristic = characteristic
+        #: How long entering waits for notifications to be turned on.
+        self.timeout = timeout
         self._mailbox: _Mailbox[bytes] = _Mailbox(max_queued)
         self._is_notification = is_notification
 
@@ -984,7 +994,7 @@ class Subscription:
         return self._mailbox.dropped
 
     async def __aenter__(self) -> Self:
-        await self.connection._add_subscriber(self, timeout=10.0)
+        await self.connection._add_subscriber(self, timeout=self.timeout)
         return self
 
     async def __aexit__(self, *exc_info) -> None:

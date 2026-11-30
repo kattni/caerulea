@@ -85,6 +85,14 @@ async def test_subscription_ends_when_peripheral_disconnects():
             await conn.read(RX)
 
 
+async def test_subscribe_timeout():
+    async with Central(FakeBackend([make_wand()], latency=0.05)) as central:
+        conn = await central.connect("AA:BB:CC:DD:EE:FF")
+        with pytest.raises(TimeoutError):
+            async with conn.subscribe(TX, timeout=0.01):
+                pass
+
+
 async def test_duplicate_uuid_needs_a_service():
     wand = make_wand()
     wand.add_service(0x180F).add_characteristic(RX, Properties.READ, b"other")
