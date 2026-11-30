@@ -841,6 +841,14 @@ async def test_peripheral_disconnects(android):
             await conn.read(LEVEL)
 
 
+async def test_connect_fails_when_link_drops_during_mtu_request(android, monkeypatch):
+    make_wand()
+    monkeypatch.setattr(BluetoothGatt, "requestMtu", lambda gatt, mtu: gatt.drop(8))
+    async with Central(android.AndroidBackend()) as central:
+        with pytest.raises(ConnectionFailed, match="timed out"):
+            await central.connect(ADDRESS)
+
+
 # API 33 changed how the receiver for bond state broadcasts is registered.
 @pytest.mark.parametrize("android", [34, 30], indirect=True)
 async def test_connect_and_pair(android):
