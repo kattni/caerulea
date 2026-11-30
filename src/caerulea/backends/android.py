@@ -43,6 +43,7 @@ from java.util import ArrayList
 from ..errors import (
     AdapterUnavailable,
     BluetoothError,
+    BondLost,
     ConnectionFailed,
     DeviceNotFound,
     GattError,
@@ -62,6 +63,10 @@ GATT_SUCCESS = 0
 GATT_ERROR = 133
 STATE_DISCONNECTED, STATE_CONNECTED = 0, 2
 BOND_NONE, BOND_BONDING, BOND_BONDED = 10, 11, 12
+#: GATT_INSUFFICIENT_AUTHENTICATION, GATT_INSUFFICIENT_ENCRYPTION and
+#: GATT_AUTH_FAIL. From a peripheral this device was paired with when it
+#: connected, they mean the peripheral no longer has the pairing.
+PAIRING_STATUSES = frozenset({5, 15, 137})
 WRITE_TYPE_NO_RESPONSE, WRITE_TYPE_DEFAULT = 1, 2
 NO_TX_POWER = -2147483648  # ScanRecord's Integer.MIN_VALUE for "absent".
 #: Seconds `connected_peripherals()` spends looking up one peripheral's services.
@@ -501,7 +506,10 @@ class _BondHandler:
         if str(cast(BluetoothDevice, device).getAddress()).upper() != self.conn.address:
             return
         state = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BOND_NONE)
-        self.conn.backend.post(self.conn._bond_state_changed, state)
+        previous = intent.getIntExtra(
+            BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BOND_NONE
+        )
+        self.conn.backend.post(self.conn._bond_state_changed, state, previous)
 
 
 def _descriptor_key(descriptor) -> tuple[int, str]:
@@ -530,6 +538,11 @@ class _Connection(BackendConnection):
         self._connected: asyncio.Future | None = None
         self._pending: tuple[str, object, asyncio.Future] | None = None
         self._characteristics: dict[int, Characteristic] = {}
+        self._bond_receiver = None
+        #: Whether this device was paired with the peripheral when it connected.
+        self._bonded_at_connect = False
+        #: Whether Android removed the pairing while connected.
+        self._bond_lost = False
         self._closing = False
         self._closed = False
         # Until open() returns, failures surface as its exception, not as a
@@ -541,13 +554,17 @@ class _Connection(BackendConnection):
     async def open(self, pair: bool) -> None:
         loop = self.backend.loop
         self._connected = loop.create_future()
-        callback = self.backend._proxies.CaeruleaGattCallback(_GattHandler(self))
-        self._gatt = self.device.connectGatt(
-            self.backend._context, False, callback, BluetoothDevice.TRANSPORT_LE
-        )
-        if self._gatt is None:
-            raise ConnectionFailed(f"Android refused to connect to {self.address}")
+        self._bonded_at_connect = self.device.getBondState() == BOND_BONDED
         try:
+            # Watched for as long as the connection lasts, for pair() and to
+            # notice Android removing a pairing the peripheral refused.
+            self._watch_bond()
+            callback = self.backend._proxies.CaeruleaGattCallback(_GattHandler(self))
+            self._gatt = self.device.connectGatt(
+                self.backend._context, False, callback, BluetoothDevice.TRANSPORT_LE
+            )
+            if self._gatt is None:
+                raise ConnectionFailed(f"Android refused to connect to {self.address}")
             await self._connected
             if pair:
                 await self.pair()
@@ -629,13 +646,25 @@ class _Connection(BackendConnection):
         if future.done():
             return
         if status != GATT_SUCCESS:
-            future.set_exception(
-                GattError(f"{kind.replace('_', ' ').capitalize()} failed", status)
-            )
+            future.set_exception(self._failure(kind, status))
         else:
             if kind == "mtu":
                 self.mtu = value
             future.set_result(value)
+
+    def _failure(self, kind: str, status: int) -> BluetoothError:
+        what = f"{kind.replace('_', ' ').capitalize()} failed"
+        if self._bond_lost:
+            return BondLost(
+                f"{what}: Android removed its pairing with {self.address} "
+                f"(status {status})"
+            )
+        if self._bonded_at_connect and status in PAIRING_STATUSES:
+            return BondLost(
+                f"{what}: {self.address} refused the pairing this device kept "
+                f"(status {status})"
+            )
+        return GattError(what, status)
 
     def _notified(self, key: int, data: bytes) -> None:
         if (ch := self._characteristics.get(key)) is not None:
@@ -650,11 +679,15 @@ class _Connection(BackendConnection):
             return  # Connected with an error status; a disconnect follows.
         reason = None
         if not (self._closing and status in (GATT_SUCCESS, 22)):
-            reason = ConnectionFailed(
-                f"{self.address} disconnected: "
-                f"{DISCONNECT_REASONS.get(status, f'status {status}')}"
-            )
-            reason.status = status
+            detail = DISCONNECT_REASONS.get(status, f"status {status}")
+            if self._bond_lost:
+                reason = BondLost(
+                    f"{self.address} disconnected: Android removed its pairing "
+                    f"with it ({detail})"
+                )
+            else:
+                reason = ConnectionFailed(f"{self.address} disconnected: {detail}")
+                reason.status = status
         if self._connected is not None and not self._connected.done():
             self._connected.set_exception(
                 reason or ConnectionFailed(f"{self.address} disconnected")
@@ -670,6 +703,9 @@ class _Connection(BackendConnection):
             except Exception as exc:  # noqa: BLE001
                 log.debug("BluetoothGatt.close() failed: %s", exc)
             self._gatt = None
+        if self._bond_receiver is not None:
+            self.backend._context.unregisterReceiver(self._bond_receiver)
+            self._bond_receiver = None
         self.backend._connections.discard(self)
 
     def _lost(self, reason: BaseException | None) -> None:
@@ -680,7 +716,12 @@ class _Connection(BackendConnection):
             future = self._pending[2]
             self._pending = None
             if not future.done():
-                future.set_exception(NotConnected(f"{self.address} disconnected"))
+                future.set_exception(
+                    # The operation that ran into a lost pairing says so.
+                    BondLost(str(reason))
+                    if isinstance(reason, BondLost)
+                    else NotConnected(f"{self.address} disconnected")
+                )
         self._close_gatt()
         if self._opened:
             self._events.disconnected(reason)
@@ -755,9 +796,7 @@ class _Connection(BackendConnection):
 
     # Pairing.
 
-    async def pair(self) -> None:
-        if self._closed:
-            raise NotConnected(f"{self.address} is disconnected")
+    def _watch_bond(self) -> None:
         context = self.backend._context
         receiver = self.backend._proxies.CaeruleaBondReceiver(_BondHandler(self))
         intents = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
@@ -767,11 +806,17 @@ class _Connection(BackendConnection):
             context.registerReceiver(receiver, intents, Context.RECEIVER_EXPORTED)
         else:
             context.registerReceiver(receiver, intents)
+        self._bond_receiver = receiver
+
+    async def pair(self) -> None:
+        if self._closed:
+            raise NotConnected(f"{self.address} is disconnected")
         # Pairing takes the pending slot, so a disconnection fails it.
         future = self.backend.loop.create_future()
         self._pending = ("bond", None, future)
         try:
-            # Checked after registering, so a change in between isn't missed.
+            # Checked after the pending slot is set, so a change in between
+            # isn't missed.
             state = self.device.getBondState()
             if state == BOND_BONDED:
                 return
@@ -784,9 +829,12 @@ class _Connection(BackendConnection):
         finally:
             if self._pending is not None and self._pending[2] is future:
                 self._pending = None
-            context.unregisterReceiver(receiver)
 
-    def _bond_state_changed(self, state: int) -> None:
+    def _bond_state_changed(self, state: int, previous: int) -> None:
+        if state == BOND_NONE and previous == BOND_BONDED and not self._closed:
+            # Android removes a pairing the peripheral refuses. Whatever fails
+            # next, the lost pairing is why.
+            self._bond_lost = True
         pending = self._pending
         if pending is None or pending[0] != "bond" or pending[2].done():
             return

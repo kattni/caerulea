@@ -32,6 +32,12 @@ class PairingFailed(BluetoothError):
     """Pairing was refused, cancelled, or failed."""
 
 
+class BondLost(PairingFailed):
+    """The peripheral no longer has the pairing this device kept for it, as
+    after the peripheral is reset. Remove the pairing from this device, in
+    Bluetooth settings, if it's still listed there, then pair again."""
+
+
 class NotConnected(BluetoothError):
     """The connection is closed. `__cause__` holds the disconnect reason, if any."""
 

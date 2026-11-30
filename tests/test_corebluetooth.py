@@ -25,6 +25,7 @@ from caerulea import (
     AdapterUnavailable,
     Advertisement,
     BluetoothError,
+    BondLost,
     Central,
     ConnectionFailed,
     NotConnected,
@@ -709,3 +710,14 @@ async def test_peripheral_disconnects(corebluetooth):
         assert "timed out" in str(conn.disconnect_error)
         with pytest.raises(NotConnected):
             await conn.read(LEVEL)
+
+
+async def test_peripheral_forgot_pairing(corebluetooth):
+    wand = make_wand()
+    async with Central(corebluetooth.CoreBluetoothBackend()) as central:
+        conn = await central.connect(IDENTIFIER)
+        MANAGERS[0].drop(
+            wand, NSError("CBErrorDomain", 14, "Peer removed pairing information.")
+        )
+        await asyncio.wait_for(conn.wait_disconnected(), 1)
+        assert isinstance(conn.disconnect_error, BondLost)
