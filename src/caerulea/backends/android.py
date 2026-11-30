@@ -532,6 +532,7 @@ class _Connection(BackendConnection):
         self._characteristics: dict[int, Characteristic] = {}
         self._closing = False
         self._closed = False
+        self._lost_reason: BaseException | None = None
         # Until open() returns, failures surface as its exception, not as a
         # disconnection, so a retried attempt can't close the core's Connection.
         self._opened = False
@@ -559,6 +560,12 @@ class _Connection(BackendConnection):
                 )
             except (BluetoothError, TimeoutError) as exc:
                 log.debug("MTU request failed; staying at %d: %s", self.mtu, exc)
+            if self._closed:
+                # The link dropped, which _lost() didn't report, since this
+                # hasn't returned yet.
+                raise self._lost_reason or ConnectionFailed(
+                    f"{self.address} disconnected"
+                )
         except BaseException:
             self._closed = True
             self._close_gatt()
@@ -676,6 +683,7 @@ class _Connection(BackendConnection):
         if self._closed:
             return
         self._closed = True
+        self._lost_reason = reason
         if self._pending is not None:
             future = self._pending[2]
             self._pending = None
