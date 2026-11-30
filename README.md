@@ -392,6 +392,14 @@ Apple platforms have no pairing call. They pair when they need to, the first
 time an encrypted characteristic is read or written. There, `pair()` and
 `unpair()` raise `NotImplementedError`, and `connect()` ignores `pair=True`.
 
+A peripheral that's reset usually forgets its pairings, while this device keeps
+its side of them. On Apple platforms and Android, caerulea then raises
+`BondLost`, a kind of `PairingFailed`, from `connect()` or the operation that
+ran into it. If the connection drops, `conn.disconnect_error` holds it. Remove
+the pairing in this device's Bluetooth settings, if it's still listed there,
+then pair again. Linux and Windows don't say why, so there you get some other
+error, such as `ConnectionFailed`.
+
 ### Disconnections
 
 Peripherals go out of range, run out of battery, and turn themselves off.
@@ -438,6 +446,7 @@ Every Bluetooth failure raises a subclass of `BluetoothError`:
 | `DeviceNotFound` | A scan saw nothing matching before its timeout |
 | `ConnectionFailed` | The connection attempt was refused, or dropped before it was usable |
 | `PairingFailed` | Pairing failed, or was refused or cancelled |
+| `BondLost` | The peripheral no longer has the pairing this device kept, as after a reset. It's also a `PairingFailed` |
 | `NotConnected` | The connection is closed. `__cause__` holds the reason, if there is one |
 | `GattError` | The peripheral or the OS refused a GATT operation. `status` holds the reason code, if there is one |
 | `AttributeNotFound` | No service, characteristic or descriptor had the UUID or handle, or more than one had the UUID. It's also a `LookupError` |

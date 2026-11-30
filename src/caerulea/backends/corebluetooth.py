@@ -52,6 +52,7 @@ from ..errors import (
     AdapterUnavailable,
     AttErrorCode,
     BluetoothError,
+    BondLost,
     ConnectionFailed,
     DeviceNotFound,
     GattError,
@@ -92,6 +93,8 @@ SCAN_ALLOW_DUPLICATES = objc_const(
 UNKNOWN, RESETTING, UNSUPPORTED, UNAUTHORIZED, POWERED_OFF, POWERED_ON = range(6)
 # CBCharacteristicWriteType
 WITH_RESPONSE, WITHOUT_RESPONSE = 0, 1
+# CBError.peerRemovedPairingInformation
+PEER_REMOVED_PAIRING_INFORMATION = 14
 
 ErrorInfo = tuple[str, int, str]
 
@@ -102,8 +105,18 @@ def _error_info(error) -> ErrorInfo | None:
     return str(error.domain), int(error.code), str(error.localizedDescription)
 
 
+def _bond_lost(info: ErrorInfo | None) -> bool:
+    """Whether CoreBluetooth says the peripheral has forgotten its pairing."""
+    return info is not None and info[:2] == (
+        "CBErrorDomain",
+        PEER_REMOVED_PAIRING_INFORMATION,
+    )
+
+
 def _gatt_error(info: ErrorInfo, what: str) -> BluetoothError:
     domain, code, message = info
+    if _bond_lost(info):
+        return BondLost(f"{what}: {message}")
     if domain == "CBATTErrorDomain":
         return GattError(f"{what}: {message}", AttErrorCode(code))
     return BluetoothError(f"{what}: {message} ({domain} {code})")
@@ -388,14 +401,14 @@ class CoreBluetoothBackend(Backend):
     def _connect_failed(self, identifier: str, info: ErrorInfo | None) -> None:
         if (waiter := self._connecting.get(identifier)) and not waiter.done():
             message = info[2] if info else "no reason given"
-            waiter.set_exception(
-                ConnectionFailed(f"Couldn't connect to {identifier}: {message}")
-            )
+            error = BondLost if _bond_lost(info) else ConnectionFailed
+            waiter.set_exception(error(f"Couldn't connect to {identifier}: {message}"))
 
     def _disconnected(self, identifier: str, info: ErrorInfo | None) -> None:
-        reason = (
-            ConnectionFailed(f"{identifier} disconnected: {info[2]}") if info else None
-        )
+        reason = None
+        if info is not None:
+            error = BondLost if _bond_lost(info) else ConnectionFailed
+            reason = error(f"{identifier} disconnected: {info[2]}")
         if (waiter := self._connecting.get(identifier)) and not waiter.done():
             waiter.set_exception(
                 reason or ConnectionFailed(f"{identifier} disconnected")
@@ -569,7 +582,12 @@ class _Connection(BackendConnection):
             future = self._pending[2]
             self._pending = None
             if not future.done():
-                future.set_exception(NotConnected(f"{self.identifier} disconnected"))
+                future.set_exception(
+                    # The operation that ran into a lost pairing says so.
+                    BondLost(str(reason))
+                    if isinstance(reason, BondLost)
+                    else NotConnected(f"{self.identifier} disconnected")
+                )
         self._detach()
         self._events.disconnected(reason)
 

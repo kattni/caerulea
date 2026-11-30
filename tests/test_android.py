@@ -22,6 +22,7 @@ import pytest
 import caerulea.backends
 from caerulea import (
     Advertisement,
+    BondLost,
     Central,
     ConnectionFailed,
     NotConnected,
@@ -431,6 +432,7 @@ class BluetoothDevice:
     ACTION_BOND_STATE_CHANGED = "android.bluetooth.device.action.BOND_STATE_CHANGED"
     EXTRA_DEVICE = "android.bluetooth.device.extra.DEVICE"
     EXTRA_BOND_STATE = "android.bluetooth.device.extra.BOND_STATE"
+    EXTRA_PREVIOUS_BOND_STATE = "android.bluetooth.device.extra.PREVIOUS_BOND_STATE"
 
     def __init__(self, address, services, mtu=247):
         self.address = address
@@ -458,8 +460,12 @@ class BluetoothDevice:
         return True
 
     def _bond_state_changed(self, state):
-        self.bond_state = state
-        extras = {self.EXTRA_DEVICE: self, self.EXTRA_BOND_STATE: state}
+        previous, self.bond_state = self.bond_state, state
+        extras = {
+            self.EXTRA_DEVICE: self,
+            self.EXTRA_BOND_STATE: state,
+            self.EXTRA_PREVIOUS_BOND_STATE: previous,
+        }
         PHONE.context.broadcast(Intent(self.ACTION_BOND_STATE_CHANGED, extras))
 
     def find(self, uuid):
@@ -842,10 +848,10 @@ async def test_connect_and_pair(android):
     async with Central(android.AndroidBackend()) as central:
         conn = await central.connect(ADDRESS, pair=True, timeout=5)
         assert wand.bond_state == BOND_BONDED
-        assert not PHONE.context.receivers
         # Already paired, so there's nothing to do.
         await conn.pair(timeout=5)
         assert wand.bond_requests == 1
+    assert not PHONE.context.receivers
 
 
 async def test_pairing_refused(android):
@@ -855,8 +861,37 @@ async def test_pairing_refused(android):
         conn = await central.connect(ADDRESS)
         with pytest.raises(PairingFailed):
             await conn.pair(timeout=5)
-        assert not PHONE.context.receivers
         assert conn.is_connected
+    assert not PHONE.context.receivers
+
+
+async def test_refused_pairing_is_bond_lost(android):
+    wand = make_wand()
+    wand.bond_state = BOND_BONDED
+    async with Central(android.AndroidBackend()) as central:
+        conn = await central.connect(ADDRESS)
+        [gatt] = wand.gatts
+
+        def refuse(characteristic):  # GATT_INSUFFICIENT_AUTHENTICATION
+            gatt._call("onCharacteristicRead", characteristic, 5)
+            return True
+
+        gatt.readCharacteristic = refuse
+        with pytest.raises(BondLost):
+            await conn.read(LEVEL)
+
+
+async def test_removed_pairing_is_bond_lost(android):
+    wand = make_wand()
+    wand.bond_state = BOND_BONDED
+    async with Central(android.AndroidBackend()) as central:
+        conn = await central.connect(ADDRESS)
+        [gatt] = wand.gatts
+        wand._bond_state_changed(BOND_NONE)
+        # After the broadcast, which goes out on the main thread.
+        PHONE.main.dispatch(lambda: gatt.drop(19))
+        await asyncio.wait_for(conn.wait_disconnected(), 1)
+        assert isinstance(conn.disconnect_error, BondLost)
 
 
 async def test_open_asks_toga_for_missing_permissions(android, monkeypatch):
