@@ -21,6 +21,7 @@ import pytest
 
 import caerulea.backends
 from caerulea import (
+    AdapterUnavailable,
     Advertisement,
     BondLost,
     Central,
@@ -45,6 +46,7 @@ USER_DESCRIPTION = normalize_uuid(0x2901)
 GATT_SUCCESS = 0
 STATE_DISCONNECTED, STATE_CONNECTED = 0, 2
 BOND_NONE, BOND_BONDING, BOND_BONDED = 10, 11, 12
+STATE_OFF, STATE_TURNING_OFF = 10, 13  # BluetoothAdapter's.
 RECEIVER_EXPORTED, RECEIVER_NOT_EXPORTED = 2, 4
 WRITE_TYPE_NO_RESPONSE, WRITE_TYPE_DEFAULT = 1, 2
 PERMISSION_GRANTED, PERMISSION_DENIED = 0, -1
@@ -320,15 +322,28 @@ def scan_result(
 
 
 class BluetoothAdapter:
+    ACTION_STATE_CHANGED = "android.bluetooth.adapter.action.STATE_CHANGED"
+    EXTRA_STATE = "android.bluetooth.adapter.extra.STATE"
+
     def __init__(self):
         self.scanner = BluetoothLeScanner()
+        self.enabled = True
 
     @staticmethod
     def checkBluetoothAddress(address):
         return re.fullmatch(r"[0-9A-F]{2}(:[0-9A-F]{2}){5}", address) is not None
 
     def isEnabled(self):
-        return True
+        return self.enabled
+
+    def turn_off(self):
+        """The user turns Bluetooth off. Scans stop without a word to their
+        callbacks, and Bluetooth broadcasts each new state."""
+        self.enabled = False
+        self.scanner.callback = None
+        for state in (STATE_TURNING_OFF, STATE_OFF):
+            extras = {self.EXTRA_STATE: state}
+            PHONE.context.broadcast(Intent(self.ACTION_STATE_CHANGED, extras))
 
     def isLeExtendedAdvertisingSupported(self):
         return True
@@ -745,6 +760,17 @@ async def test_scan(android):
     )
 
 
+async def test_scan_fails_when_bluetooth_turns_off(android):
+    async with (
+        Central(android.AndroidBackend()) as central,
+        central.scan() as scanner,
+    ):
+        PHONE.adapter.turn_off()
+        with pytest.raises(AdapterUnavailable):
+            await asyncio.wait_for(anext(scanner), 1)
+    assert not PHONE.context.receivers
+
+
 async def test_connect_discovers_gatt_table_and_requests_mtu(android):
     wand = make_wand()
     async with Central(android.AndroidBackend()) as central:
@@ -769,6 +795,14 @@ async def test_connect_discovers_gatt_table_and_requests_mtu(android):
         ]
         assert wand.gatts[0].mtu_requests == [517]
         assert conn.mtu == 247
+
+
+async def test_connect_fails_when_bluetooth_is_off(android):
+    make_wand()
+    async with Central(android.AndroidBackend()) as central:
+        PHONE.adapter.turn_off()
+        with pytest.raises(AdapterUnavailable, match="turned off"):
+            await central.connect(ADDRESS)
 
 
 async def test_connect_retries_status_133(android):

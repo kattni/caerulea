@@ -151,6 +151,9 @@ async with central.scan(timeout=10) as scanner:
 The loop ends when `timeout` passes. With no timeout, it runs until you break
 out of it. Leaving the `async with` block always stops the scan.
 
+If Bluetooth is turned off, the loop raises `AdapterUnavailable`. The scan
+doesn't resume when Bluetooth comes back on, so start a new one then.
+
 Every advertising packet is reported, so expect to see each peripheral many
 times. Pass `service_uuids=` to see only peripherals advertising one of those
 services. Several scans can run at once, each with its own options, and each
@@ -348,6 +351,10 @@ async with conn.subscribe(HEART_RATE) as readings:
 The loop ends when the connection closes. Leaving the block turns
 notifications off again.
 
+Turning notifications on gives up after 10 seconds by default, and raises
+`TimeoutError`. Pass `timeout=` to change that, or `timeout=None` to wait as
+long as it takes.
+
 To wait for one value, use `get()`. It raises `TimeoutError` if nothing
 arrives in time, and `NotConnected` once the connection has closed and you've
 read everything that arrived before it did:
@@ -391,6 +398,8 @@ Android only lets the user remove a pairing, in Bluetooth settings, so
 Apple platforms have no pairing call. They pair when they need to, the first
 time an encrypted characteristic is read or written. There, `pair()` and
 `unpair()` raise `NotImplementedError`, and `connect()` ignores `pair=True`.
+Subscribing can be that first time, so give `subscribe()` a `timeout=` long
+enough for the user to answer the OS's pairing prompt.
 
 A peripheral that's reset usually forgets its pairings, while this device keeps
 its side of them. On Apple platforms and Android, caerulea then raises

@@ -314,6 +314,14 @@ class CBCentralManager(Delegating):
             setting=(peripheral, "connected", False),
         )
 
+    def power_off(self):
+        """The user turns Bluetooth off. The scan stops, and the delegate only
+        hears that the state changed."""
+        self.scanning = False
+        self._tell(
+            "centralManagerDidUpdateState_", setting=(self, "state", POWERED_OFF)
+        )
+
 
 class CBService(ObjCObject):
     def __init__(self, uuid, characteristics, primary=True):
@@ -599,6 +607,16 @@ async def test_scan(corebluetooth):
     assert second == Advertisement(
         identifier=IDENTIFIER, name="Wand", service_uuids=(SERVICE,)
     )
+
+
+async def test_scan_fails_when_bluetooth_turns_off(corebluetooth):
+    async with (
+        Central(corebluetooth.CoreBluetoothBackend()) as central,
+        central.scan() as scanner,
+    ):
+        MANAGERS[0].power_off()
+        with pytest.raises(AdapterUnavailable):
+            await asyncio.wait_for(anext(scanner), 1)
 
 
 async def test_connect_discovers_gatt_table(corebluetooth):

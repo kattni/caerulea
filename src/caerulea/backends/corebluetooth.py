@@ -383,6 +383,9 @@ class CoreBluetoothBackend(Backend):
             reason = AdapterUnavailable(
                 f"Bluetooth became unavailable (CBManagerState {state})"
             )
+            # CoreBluetooth stops the scan without saying so, and doesn't
+            # resume it, so end it here and let the caller scan again.
+            self.emit_scan_error(reason)
             for waiter in self._connecting.values():
                 if not waiter.done():
                     waiter.set_exception(reason)
